@@ -122,19 +122,50 @@ Technical documentation is available in [`docs/`](./docs/):
 - [Configuration](./docs/configuration.md) — includes [Web Publishing](./docs/configuration.md#web-publishing) and [Monitoring](./docs/configuration.md#monitoring)
 - [Reverse Proxy](./docs/reverse-proxy.md) — running behind an external TLS-terminating proxy or CDN
 - [API Reference](./docs/api.md)
+- [AI Agent Integration](./docs/ai-agent-integration.md) — MCP setup and authentication
+- [Agent Keys](./docs/agent-keys.md) — create and configure a key in Team Relay Sync
 
 ---
 
-## Part of the Entire VC Toolbox
+## MCP
 
-| Product | What it does | Link |
-|---------|-------------|------|
-| **Local Sync** | Vault ↔ AI dev tools sync | [repo](https://github.com/entire-vc/evc-local-sync-plugin) |
-| **Team Relay** ← you are here | Self-hosted collaboration server | this repo |
-| **Team Relay Sync** | Obsidian plugin for Team Relay | [install](https://community.obsidian.md/plugins/team-relay-sync) / [repo](https://github.com/entire-vc/evc-team-relay-obsidian) |
-| **Team Relay MCP** | MCP server for AI agent access to vault | [repo](https://github.com/entire-vc/evc-team-relay-mcp) / [PyPI](https://pypi.org/project/evc-team-relay-mcp/) |
-| **OpenClaw Skill** | AI agent skill for OpenClaw | [ClawHub](https://clawhub.ai/venturecrew/evc-team-relay) / [repo](https://github.com/entire-vc/evc-team-relay-openclaw-skill) |
-| **Spark MCP** | MCP server for AI workflow catalog | [repo](https://github.com/entire-vc/evc-spark-mcp) |
+The [Team Relay MCP server](https://github.com/entire-vc/evc-team-relay-mcp) connects MCP-compatible clients to shared Team Relay notes. Run it from [PyPI](https://pypi.org/project/evc-team-relay-mcp/) with [uv](https://docs.astral.sh/uv/):
+
+```bash
+uvx evc-team-relay-mcp
+```
+
+Configure your Team Relay control plane URL and authenticate with an Agent Key created in **Team Relay Sync → Settings → Agent Keys**, or with email/password credentials. See [AI Agent Integration](docs/ai-agent-integration.md) for client configuration and [Agent Keys](docs/agent-keys.md) for key setup.
+
+## Integrations
+
+### Team Relay Sync (Obsidian)
+
+[Team Relay Sync](https://community.obsidian.md/plugins/team-relay-sync) brings real-time CRDT collaboration, shared folders, agent keys, and web publishing inside Obsidian.
+
+Install from **Settings → Community Plugins → Browse → Team Relay Sync**, or [open the plugin listing in Obsidian](obsidian://show-plugin?id=team-relay-sync). Manual and BRAT installation instructions are in the [repository](https://github.com/entire-vc/evc-team-relay-obsidian).
+
+### BB plugin (`bb-plugin-team-relay`)
+
+The [BB plugin](https://github.com/entire-vc/bb-plugin-team-relay) lets you browse, search, attach, and edit shared Team Relay Markdown vaults alongside BB threads, with native agent tools and the `bb relay` CLI. Requires **BB 0.50.1+**.
+
+Install with a `bb` CLI connected to your BB server:
+
+```bash
+bb plugin install git:https://github.com/entire-vc/bb-plugin-team-relay.git@v0.1.0
+```
+
+Then open **Team Relay** in the BB sidebar and choose **Connect with browser**, or run `bb relay login`.
+
+### OpenClaw skill (`evc-team-relay-openclaw-skill`)
+
+The [OpenClaw skill](https://clawhub.ai/venturecrew/evc-team-relay) integrates OpenClaw agents with Team Relay through bash scripts and the REST API. See the [repository](https://github.com/entire-vc/evc-team-relay-openclaw-skill) for configuration and usage.
+
+```bash
+openclaw skills install @venturecrew/evc-team-relay
+```
+
+If your client supports MCP, use the [MCP server](#mcp) instead.
 
 ---
 

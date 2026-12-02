@@ -1,5 +1,5 @@
 import { error } from '@sveltejs/kit';
-import { getShareBySlug, validateSession, validateUserToken, getFolderFileContent, ShareNotFoundError } from '#lib/api.js';
+import { getShareBySlug, validateSession, validateUserToken, getFolderFileContent, ShareNotFoundError, ShareAuthRejectedError } from '#lib/api.js';
 import { renderMarkdown } from '#lib/markdown.js';
 import type { PageServerLoad } from './$types';
 
@@ -25,7 +25,7 @@ export const load: PageServerLoad = async ({ params, cookies, url }) => {
 
 	try {
 		// Fetch share metadata from Control Plane (agent_key and web_session forwarded so CP can expose content)
-		const share = await getShareBySlug(slug, agentKey, cookies.get('web_session'));
+		const share = await getShareBySlug(slug, agentKey, cookies.get('web_session'), cookies.get('auth_token'));
 
 		// For protected shares, check if user has valid session (password-based)
 		let isAuthenticated = false;
@@ -83,6 +83,9 @@ export const load: PageServerLoad = async ({ params, cookies, url }) => {
 					const fileData = await getFolderFileContent(slug, readmePath, sessionToken, authToken, agentKey);
 					readmeContent = fileData.content;
 				} catch (err) {
+					// A rejected user token is an auth answer: surface it as the
+					// page's 401 (outer catch), not a folder without its README.
+					if (err instanceof ShareAuthRejectedError) throw err;
 					console.error('Failed to load README.md:', err);
 				}
 			}
@@ -118,6 +121,9 @@ export const load: PageServerLoad = async ({ params, cookies, url }) => {
 		};
 	} catch (err) {
 		if (err && typeof err === 'object' && 'status' in err) throw err;
+		if (err instanceof ShareAuthRejectedError) {
+			throw error(401, 'This share requires authentication. Please sign in to view it.');
+		}
 		if (err instanceof ShareNotFoundError) {
 			console.error('Share not found:', err);
 			throw error(404, 'Share not found or not published');

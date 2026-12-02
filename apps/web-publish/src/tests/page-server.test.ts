@@ -35,7 +35,7 @@ vi.mock('@sveltejs/kit', async (importOriginal) => {
 });
 
 import * as api from '#lib/api.js';
-import { ShareNotFoundError } from '#lib/api.js';
+import { ShareNotFoundError, ShareAuthRejectedError } from '#lib/api.js';
 import { load } from '../routes/[slug]/+page.server.js';
 
 // Helper: build a minimal mock share
@@ -162,7 +162,7 @@ describe('load() — protected share', () => {
 			url: makeUrl()
 		});
 
-		expect(api.getShareBySlug).toHaveBeenCalledWith('test-slug', undefined, 'my-session-token');
+		expect(api.getShareBySlug).toHaveBeenCalledWith('test-slug', undefined, 'my-session-token', undefined);
 	});
 });
 
@@ -202,6 +202,33 @@ describe('load() — private share', () => {
 		});
 
 		expect(data.share.visibility).toBe('private');
+	});
+
+	it('forwards the auth_token cookie to CP so a member gets the content (d21c9e3a)', async () => {
+		vi.mocked(api.getShareBySlug).mockResolvedValue(
+			makeShare({ visibility: 'private', web_content: '# Private Doc' })
+		);
+		vi.mocked(api.validateUserToken).mockResolvedValue({ valid: true, user_id: 'user-123' });
+
+		await load({
+			params: { slug: 'test-slug' },
+			cookies: makeCookies({ auth_token: 'valid-jwt' }),
+			url: makeUrl()
+		});
+
+		expect(api.getShareBySlug).toHaveBeenCalledWith('test-slug', undefined, undefined, 'valid-jwt');
+	});
+
+	it('throws 401 (sign in again), not 503, when CP rejects the user token (d21c9e3a)', async () => {
+		vi.mocked(api.getShareBySlug).mockRejectedValue(new ShareAuthRejectedError());
+
+		await expect(
+			load({
+				params: { slug: 'test-slug' },
+				cookies: makeCookies({ auth_token: 'stale-jwt' }),
+				url: makeUrl()
+			})
+		).rejects.toMatchObject({ status: 401 });
 	});
 
 	it('loads successfully when agent_key is accepted by CP (content non-null)', async () => {
@@ -266,6 +293,47 @@ describe('load() — server-rendered HTML (contentHtml/readmeHtml)', () => {
 		});
 
 		expect(data.readmeHtml).toMatch(/<h1[^>]*>Folder Overview<\/h1>/);
+	});
+
+	it('answers 401 when CP rejects the user token on the README (private folder)', async () => {
+		vi.mocked(api.getShareBySlug).mockResolvedValue(
+			makeShare({
+				kind: 'folder',
+				visibility: 'private',
+				web_content: null,
+				web_folder_items: [{ path: 'README.md', name: 'README.md', type: 'doc' }]
+			})
+		);
+		vi.mocked(api.validateUserToken).mockResolvedValue({ valid: true, user_id: 'member' });
+		vi.mocked(api.getFolderFileContent).mockRejectedValue(new ShareAuthRejectedError());
+
+		await expect(
+			load({
+				params: { slug: 'test-slug' },
+				cookies: makeCookies({ auth_token: 'revoked-jwt' }),
+				url: makeUrl()
+			})
+		).rejects.toMatchObject({ status: 401 });
+	});
+
+	it('still renders the folder when the README fetch fails for another reason', async () => {
+		vi.mocked(api.getShareBySlug).mockResolvedValue(
+			makeShare({
+				kind: 'folder',
+				visibility: 'public',
+				web_content: null,
+				web_folder_items: [{ path: 'README.md', name: 'README.md', type: 'doc' }]
+			})
+		);
+		vi.mocked(api.getFolderFileContent).mockRejectedValue(new Error('boom'));
+
+		const data = await load({
+			params: { slug: 'test-slug' },
+			cookies: makeCookies(),
+			url: makeUrl()
+		});
+
+		expect(data.readmeHtml).toBeNull();
 	});
 
 	it('readmeHtml is null when the folder has no README', async () => {

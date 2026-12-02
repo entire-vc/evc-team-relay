@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import RedirectResponse
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -12,8 +13,9 @@ from app.core.metrics import OAUTH_LOGINS_TOTAL
 from app.db import models
 from app.db.session import get_db
 from app.schemas import oauth as oauth_schema
-from app.services import audit_service, oauth_service, session_service
+from app.services import audit_service, oauth_link_service, oauth_service, session_service
 from app.services.notification_service import get_notification_service
+from app.utils.url import get_base_url
 
 router = APIRouter(prefix="/auth/oauth", tags=["oauth"])
 
@@ -124,6 +126,22 @@ async def callback(
     """
     settings = get_settings()
 
+    if state.startswith(oauth_link_service.STATE_PREFIX):
+        provider_obj = oauth_service.get_oauth_provider(db, provider)
+        try:
+            await oauth_link_service.complete(
+                db, request.cookies.get("user_session"), provider_obj, state, code
+            )
+        except HTTPException as exc:
+            result = "conflict" if exc.status_code == 409 else "failed"
+        else:
+            result = "linked"
+        return RedirectResponse(
+            f"/account/recover?result={result}",
+            status_code=303,
+            headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
+        )
+
     # Decode and validate state
     state_data = oauth_service.decode_state(state)
 
@@ -185,6 +203,20 @@ async def callback(
                     },
                 )
                 db.commit()
+                # Only the existing, locally constructed account browser flow
+                # gets a recovery page. API clients keep the explicit 409.
+                from urllib.parse import quote
+
+                account_return = (
+                    f"{get_base_url(request)}/connect/oauth/complete"
+                    f"?next={quote('/account/', safe='')}"
+                )
+                if state_data.return_url == account_return:
+                    return RedirectResponse(
+                        "/account/recover?result=required",
+                        status_code=303,
+                        headers={"Cache-Control": "no-store"},
+                    )
                 raise HTTPException(
                     status_code=status.HTTP_409_CONFLICT,
                     detail=(
@@ -250,8 +282,16 @@ async def callback(
                 detail="Auto-registration is disabled. Please contact administrator.",
             )
     else:
-        # Existing OAuth user - sync info on each login
-        sync_updated, sync_changes = oauth_service.sync_user_info(db, user, userinfo)
+        # Recovery links authenticate only; IdP groups cannot elevate CP rights.
+        sync_allowed = db.scalar(
+            select(models.UserOAuthAccount.profile_sync_allowed).where(
+                models.UserOAuthAccount.provider_id == provider_obj.id,
+                models.UserOAuthAccount.provider_user_id == userinfo.sub,
+            )
+        )
+        sync_updated, sync_changes = (
+            oauth_service.sync_user_info(db, user, userinfo) if sync_allowed else (False, {})
+        )
 
         # Log user info sync if changes were made
         if sync_updated:
@@ -279,10 +319,8 @@ async def callback(
     # Create access token
     from app.core import security
 
-    access_token = security.create_access_token(str(user.id))
-
     # Create session with refresh token
-    _, refresh_token = session_service.create_session(
+    session, refresh_token = session_service.create_session(
         db=db,
         user_id=user.id,
         device_name=f"OAuth ({provider})",
@@ -290,6 +328,7 @@ async def callback(
         ip_address=get_client_ip(request),
         expires_days=settings.refresh_token_expire_days,
     )
+    access_token = security.create_access_token(str(user.id), session_id=str(session.id))
 
     OAUTH_LOGINS_TOTAL.labels(provider=provider, status="success").inc()
 

@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import secrets
 import uuid
-from datetime import timedelta
+from datetime import timedelta, timezone
 
 from fastapi import HTTPException, status
 from sqlalchemy import select
@@ -114,7 +114,9 @@ def _hash_admin_2fa_pending_token(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
 
-def create_admin_2fa_pending_token(db: Session, user_id: uuid.UUID) -> str:
+def create_admin_2fa_pending_token(
+    db: Session, user_id: uuid.UUID, *, source_session_id: uuid.UUID | None = None
+) -> str:
     """Create the second-factor handle for the admin-ui login flow (TR-06, #fceefc4f).
 
     Password verified, TOTP still required. Deliberately a separate DB-backed
@@ -124,6 +126,10 @@ def create_admin_2fa_pending_token(db: Session, user_id: uuid.UUID) -> str:
     purpose. See AdminLoginPendingToken's docstring for the full rationale.
     """
     raw_token = secrets.token_hex(32)
+    if source_session_id is not None:
+        # The stored hash covers the source ID as well as the random handle.
+        # Removing/changing this binding cannot turn OAuth into password proof.
+        raw_token = f"oauth.{source_session_id}.{raw_token}"
     token_hash = _hash_admin_2fa_pending_token(raw_token)
     now = security.utcnow()
     record = models.AdminLoginPendingToken(
@@ -136,6 +142,13 @@ def create_admin_2fa_pending_token(db: Session, user_id: uuid.UUID) -> str:
     db.add(record)
     db.commit()
     return raw_token
+
+
+def pending_2fa_source_session_id(raw_token: str) -> uuid.UUID | None:
+    """Read the source binding only after validating the complete opaque handle."""
+    if raw_token.startswith("oauth."):
+        return uuid.UUID(raw_token.split(".", 2)[1])
+    return None
 
 
 def validate_admin_2fa_pending_token(db: Session, raw_token: str) -> models.User | None:
@@ -161,6 +174,19 @@ def validate_admin_2fa_pending_token(db: Session, raw_token: str) -> models.User
     user = db.get(models.User, record.user_id)
     if not user or not user.is_active:
         return None
+    try:
+        source_id = pending_2fa_source_session_id(raw_token)
+    except (ValueError, IndexError):
+        return None
+    if source_id is not None:
+        source = db.get(models.UserSession, source_id, populate_existing=True)
+        if not source or source.user_id != user.id:
+            return None
+        expiry = source.expires_at
+        if expiry.tzinfo is None:
+            expiry = expiry.replace(tzinfo=timezone.utc)
+        if expiry <= now:
+            return None
     return user
 
 

@@ -8,7 +8,7 @@ import secrets
 import uuid
 from datetime import datetime, timedelta, timezone
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from slowapi import Limiter
 from sqlalchemy import func, select
@@ -20,10 +20,12 @@ from app.core.http import get_client_ip
 from app.core.ratelimit import rate_limit_key
 from app.db import models
 from app.db.session import get_db
+from app.services import audit_service
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/v1/web/shares/{share_id}/agent-keys", tags=["web"])
+self_router = APIRouter(prefix="/v1/agent-keys", tags=["web"])
 limiter = Limiter(key_func=rate_limit_key)
 
 
@@ -404,3 +406,81 @@ def update_agent_key_scopes(
     )
 
     return _to_list_item(agent_key, security.utcnow())
+
+
+@self_router.delete("/self", status_code=status.HTTP_200_OK)
+@limiter.limit("30/minute")
+def revoke_self_agent_key(
+    request: Request,
+    response: Response,
+    db: Session = Depends(get_db),
+) -> dict:
+    """Self-revoke the agent key supplied in X-Agent-Key (Disconnect / logout)."""
+    raw_key = request.headers.get("X-Agent-Key")
+    if not raw_key:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="X-Agent-Key header required",
+        )
+
+    key_hash = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
+    agent_key = db.execute(
+        select(models.ShareAgentKey).where(models.ShareAgentKey.key_hash == key_hash)
+    ).scalar_one_or_none()
+    if agent_key is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid agent key",
+        )
+
+    now = security.utcnow()
+    if agent_key.revoked_at is not None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Agent key has been revoked",
+        )
+    if agent_key.expires_at is not None:
+        exp = (
+            agent_key.expires_at.replace(tzinfo=timezone.utc)
+            if agent_key.expires_at.tzinfo is None
+            else agent_key.expires_at
+        )
+        if exp <= now:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Agent key has expired",
+            )
+
+    agent_key.revoked_at = now
+    audit_service.log_action(
+        db=db,
+        action=models.AuditAction.SESSION_REVOKED,
+        actor_user_id=agent_key.created_by,
+        target_share_id=agent_key.share_id,
+        ip_address=get_client_ip(request),
+        user_agent=request.headers.get("user-agent"),
+        details={
+            "event": "agent_key.self_revoked",
+            "key_id": str(agent_key.id),
+            "label": agent_key.label,
+        },
+    )
+    db.commit()
+
+    logger.info(
+        "agent_key.self_revoked",
+        extra={
+            "event": "agent_key.self_revoked",
+            "key_id": str(agent_key.id),
+            "share_id": str(agent_key.share_id),
+            "ip": get_client_ip(request),
+        },
+    )
+
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Pragma"] = "no-cache"
+    return {
+        "id": str(agent_key.id),
+        "share_id": str(agent_key.share_id),
+        "revoked_at": agent_key.revoked_at.isoformat(),
+    }

@@ -1,14 +1,22 @@
-import { redirect } from '@sveltejs/kit';
+import { isRedirect, redirect } from '@sveltejs/kit';
 import { getServerInfo, getOAuthAuthorizeUrl } from '#lib/api.js';
 import type { PageServerLoad } from './$types';
+
+// Only same-site absolute paths are accepted as a post-login target; anything
+// else (absolute URLs, protocol-relative `//host`, `/\\host`) falls back to `/`.
+function safeReturnPath(raw: string | null): string {
+	if (!raw || !raw.startsWith('/') || raw.startsWith('//') || raw.startsWith('/\\')) {
+		return '/';
+	}
+	return raw;
+}
 
 export const load: PageServerLoad = async ({ url, cookies }) => {
 	// Check if already logged in
 	const existingToken = cookies.get('auth_token');
 	if (existingToken) {
 		// Redirect to return URL or home
-		const returnTo = url.searchParams.get('return') || '/';
-		throw redirect(302, returnTo);
+		throw redirect(302, safeReturnPath(url.searchParams.get('return')));
 	}
 
 	try {
@@ -41,8 +49,7 @@ export const load: PageServerLoad = async ({ url, cookies }) => {
 		});
 
 		// Store return URL
-		const returnTo = url.searchParams.get('return') || '/';
-		cookies.set('oauth_return', returnTo, {
+		cookies.set('oauth_return', safeReturnPath(url.searchParams.get('return')), {
 			path: '/',
 			httpOnly: true,
 			secure: url.protocol === 'https:',
@@ -50,11 +57,12 @@ export const load: PageServerLoad = async ({ url, cookies }) => {
 			maxAge: 600
 		});
 
-		// Redirect to OAuth provider
-		throw redirect(302, authResponse.authorize_url);
+		// Redirect to OAuth provider. SvelteKit 3 rejects external redirect()
+		// targets unless explicitly allowed; the URL comes from the control plane.
+		throw redirect(302, authResponse.authorize_url, { external: true });
 	} catch (err) {
 		// If it's a redirect, re-throw it
-		if (err && typeof err === 'object' && 'status' in err && err.status === 302) {
+		if (isRedirect(err)) {
 			throw err;
 		}
 

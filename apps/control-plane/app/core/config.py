@@ -307,6 +307,9 @@ class Settings(BaseSettings):
     billing_webhook_secret: str = Field(default="")
     billing_grace_period_days: int = Field(default=7)
     billing_return_url: str = Field(default="", description="Return URL after checkout")
+    billing_web_checkout_enabled: bool = Field(
+        default=False, description="Enable account checkout only after instance payment approval"
+    )
     # Offer §13.3: delete a user's share data N days after their subscription
     # cancels/expires, unless they resubscribe first. Off by default — this
     # is an irreversible destructive action on user data and must be turned

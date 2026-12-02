@@ -11,12 +11,16 @@ import { describe, it, expect, vi } from 'vitest';
 
 vi.mock('$app/env/private', () => ({ EMBED_TOKEN_SECRET: undefined, WEB_PUBLISH_AGENT_KEY: undefined }));
 
-vi.mock('#lib/api.js', () => ({
-	getShareBySlug: vi.fn(),
-	validateSession: vi.fn(),
-	validateUserToken: vi.fn(),
-	getFolderFileContent: vi.fn()
-}));
+vi.mock('#lib/api.js', async (importOriginal) => {
+	const mod = await importOriginal();
+	return {
+		...mod,
+		getShareBySlug: vi.fn(),
+		validateSession: vi.fn(),
+		validateUserToken: vi.fn(),
+		getFolderFileContent: vi.fn()
+	};
+});
 
 vi.mock('@sveltejs/kit', async (importOriginal) => {
 	const mod = await importOriginal();
@@ -74,7 +78,7 @@ describe('folder-file load() — protected-share session', () => {
 			url: makeUrl()
 		});
 
-		expect(api.getShareBySlug).toHaveBeenCalledWith('test-slug', undefined, 'my-session-token');
+		expect(api.getShareBySlug).toHaveBeenCalledWith('test-slug', undefined, 'my-session-token', undefined);
 	});
 });
 
@@ -191,5 +195,74 @@ describe('folder-file load() — matches items with URL-meaningful characters', 
 				url: makeUrl()
 			})
 		).rejects.toMatchObject({ status: 404 });
+	});
+});
+
+// ---------------------------------------------------------------------------
+// Private share, signed-in member (d21c9e3a)
+// ---------------------------------------------------------------------------
+// After Sign In the OAuth callback leaves the user's JWT in the auth_token
+// cookie. load() must send it to CP when fetching the share: without it the
+// CP returns the anonymous view (web_folder_items stripped) and every note of
+// the private share 404s for its own owner/member.
+// ---------------------------------------------------------------------------
+
+describe('folder-file load() — private share, signed-in member', () => {
+	it('sends auth_token to CP and renders the note', async () => {
+		vi.mocked(api.getShareBySlug).mockImplementation(async (_slug, _agentKey, _session, authToken) =>
+			makeShare({
+				visibility: 'private',
+				web_folder_items: authToken
+					? [{ path: 'notes/open-target.md', name: 'open-target.md', type: 'doc' }]
+					: null
+			})
+		);
+		vi.mocked(api.validateUserToken).mockResolvedValue({ valid: true, user_id: 'member' });
+		vi.mocked(api.getFolderFileContent).mockResolvedValue({
+			path: 'notes/open-target.md',
+			name: 'open-target.md',
+			type: 'doc',
+			content: 'MEMBER-MARKER'
+		});
+
+		const data = await load({
+			params: { slug: 'test-slug', path: 'notes/open-target.md' },
+			cookies: makeCookies({ auth_token: 'member-jwt' }),
+			url: makeUrl()
+		});
+
+		expect(api.getShareBySlug).toHaveBeenCalledWith('test-slug', undefined, undefined, 'member-jwt');
+		expect(data.content).toBe('MEMBER-MARKER');
+	});
+
+	it('answers 401, not the placeholder, when CP rejects the token on the file content', async () => {
+		vi.mocked(api.getShareBySlug).mockResolvedValue(
+			makeShare({
+				visibility: 'private',
+				web_folder_items: [{ path: 'notes/open-target.md', name: 'open-target.md', type: 'doc' }]
+			})
+		);
+		vi.mocked(api.validateUserToken).mockResolvedValue({ valid: true, user_id: 'member' });
+		vi.mocked(api.getFolderFileContent).mockRejectedValue(new api.ShareAuthRejectedError());
+
+		await expect(
+			load({
+				params: { slug: 'test-slug', path: 'notes/open-target.md' },
+				cookies: makeCookies({ auth_token: 'revoked-jwt' }),
+				url: makeUrl()
+			})
+		).rejects.toMatchObject({ status: 401 });
+	});
+
+	it('answers 401 when CP rejects the user token (non-member or expired)', async () => {
+		vi.mocked(api.getShareBySlug).mockRejectedValue(new api.ShareAuthRejectedError());
+
+		await expect(
+			load({
+				params: { slug: 'test-slug', path: 'notes/open-target.md' },
+				cookies: makeCookies({ auth_token: 'stranger-jwt' }),
+				url: makeUrl()
+			})
+		).rejects.toMatchObject({ status: 401 });
 	});
 });

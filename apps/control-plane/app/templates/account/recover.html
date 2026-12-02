@@ -1,0 +1,56 @@
+{% set t = {
+  'title': 'Добавить вход через Casdoor', 'back': 'К личному кабинету',
+  'intro': 'Подтвердите новую учётную запись в Casdoor, чтобы входить с ней в этот профиль Team Relay.',
+  'preserved': 'Тариф, папки, права и прежние способы входа сохранятся.',
+  'action': 'Подтвердить в Casdoor',
+  'absent': 'Нужна действующая сессия Team Relay в этом браузере. Откройте эту страницу там, где уже выполнен вход. Без такой сессии привязка недоступна.',
+  'required': 'Новая учётная запись Casdoor ещё не привязана к существующему профилю.',
+  'failed': 'Не удалось подтвердить привязку. Сессия могла истечь или запрос уже использован. Начните заново из действующей сессии.',
+  'conflict': 'Эта учётная запись Casdoor уже связана с другим профилем. Привязка не изменена.',
+  'linked': 'Вход через Casdoor добавлен. Прежняя привязка сохранена.',
+  'none': 'Casdoor временно недоступен.'
+} if is_ru else {
+  'title': 'Add Casdoor sign-in', 'back': 'Back to your account',
+  'intro': 'Confirm the new account in Casdoor to use it to sign in to this Team Relay profile.',
+  'preserved': 'Your plan, folders, permissions and existing sign-in methods will stay the same.',
+  'action': 'Confirm in Casdoor',
+  'absent': 'An active Team Relay session in this browser is required. Open this page where you are already signed in. Linking is unavailable without that session.',
+  'required': 'The new Casdoor account is not linked to the existing profile yet.',
+  'failed': 'Could not verify the link. Your session may have expired or the request was already used. Start again from an active session.',
+  'conflict': 'This Casdoor account is already linked to another profile. The link was not changed.',
+  'linked': 'Casdoor sign-in added. Your previous identity link is preserved.',
+  'none': 'Casdoor is temporarily unavailable.'
+} %}
+<!doctype html>
+<html lang="{{ 'ru' if is_ru else 'en' }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <meta name="referrer" content="no-referrer">
+  <title>{{ t.title }} · Team Relay</title>
+  <link rel="icon" href="{{ branding.favicon_url }}">
+  <link rel="stylesheet" href="/static/css/account.css">
+</head>
+<body class="{{ 'account-ru' if is_ru else 'account-entire' }}">
+  <header class="masthead"><a class="brand" href="/account/">Team Relay</a></header>
+  <main><section class="signin panel">
+    <h1>{{ t.title }}</h1>
+    {% if result in ('required', 'failed', 'conflict', 'linked') %}
+    <p role="status">{{ t[result] }}</p>
+    {% endif %}
+    {% if user and result != 'linked' %}
+    <p class="subtle email">{{ user.email }}</p>
+    <p>{{ t.intro }}</p><p>{{ t.preserved }}</p>
+    {% for provider in providers %}
+    <form action="/account/link" method="post">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="provider_name" value="{{ provider.name }}">
+      <button class="button checkout-button" type="submit">{{ t.action }}</button>
+    </form>
+    {% else %}<p>{{ t.none }}</p>{% endfor %}
+    {% elif not user %}<p>{{ t.absent }}</p>{% endif %}
+    <p class="recovery-back"><a href="/account/">{{ t.back }}</a></p>
+  </section></main>
+</body>
+</html>

@@ -36,6 +36,19 @@ export class ShareNotFoundError extends Error {
 	}
 }
 
+/**
+ * Thrown when the Control Plane rejects the credentials sent for a PRIVATE
+ * share (its 401): an expired user token, or a signed-in user who is neither
+ * owner nor member. The page answers with its own 401 (sign in again), not a
+ * 503 outage.
+ */
+export class ShareAuthRejectedError extends Error {
+	constructor(message = 'Credentials rejected for this share') {
+		super(message);
+		this.name = 'ShareAuthRejectedError';
+	}
+}
+
 export interface FolderItem {
 	path: string;
 	name: string;
@@ -76,7 +89,8 @@ export interface SessionValidation {
 export async function getShareBySlug(
 	slug: string,
 	agentKey?: string,
-	sessionToken?: string
+	sessionToken?: string,
+	authToken?: string
 ): Promise<WebShare> {
 	const urlObj = new URL(`${CONTROL_PLANE_URL}/v1/web/shares/${slug}`);
 	// Agent key goes in the X-Agent-Key header, never the query string — a query
@@ -85,11 +99,19 @@ export async function getShareBySlug(
 	const headers: Record<string, string> = {};
 	if (agentKey) headers['X-Agent-Key'] = agentKey;
 	if (sessionToken) headers['Cookie'] = `web_session=${sessionToken}`;
+	// Signed-in reader (auth_token cookie from the OAuth callback): without the
+	// Bearer the CP answers a PRIVATE share with its anonymous view — content
+	// and web_folder_items stripped — so an owner/member saw an empty folder
+	// and a 404 on every note after Sign In (d21c9e3a).
+	if (authToken) headers['Authorization'] = `Bearer ${authToken}`;
 	const response = await fetchWithTimeout(urlObj.toString(), { headers });
 
 	if (!response.ok) {
 		if (response.status === 404) {
 			throw new ShareNotFoundError();
+		}
+		if (response.status === 401 && authToken) {
+			throw new ShareAuthRejectedError();
 		}
 		throw new Error(`Failed to fetch share: ${response.statusText}`);
 	}
@@ -322,6 +344,9 @@ export async function getFolderFileContent(
 	const response = await fetchWithTimeout(urlObj.toString(), { headers });
 
 	if (!response.ok) {
+		if (response.status === 401 && authToken) {
+			throw new ShareAuthRejectedError();
+		}
 		throw new Error(`Failed to fetch file content: ${response.statusText}`);
 	}
 
