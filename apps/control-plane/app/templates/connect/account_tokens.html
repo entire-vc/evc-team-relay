@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{{ branding.name if branding and branding.name else 'Team Relay' }} - Account Tokens</title>
+    <link rel="icon" type="image/svg+xml" href="/static/img/evc-ava.svg">
+    <link rel="stylesheet" href="/static/css/admin.css">
+    <style>
+        .tokens-wrap {
+            max-width: 960px;
+            margin: 2rem auto;
+        }
+        .tokens-header {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            margin-bottom: 1.5rem;
+            padding-bottom: 1rem;
+            border-bottom: 1px solid var(--border, #e2e8f0);
+        }
+        .tokens-brand {
+            display: flex;
+            align-items: center;
+            gap: 0.65rem;
+            font-weight: 600;
+            font-size: 1.2rem;
+        }
+        .tokens-nav {
+            display: flex;
+            align-items: center;
+            gap: 0.75rem;
+            font-size: 0.9rem;
+        }
+        .secret-box {
+            background: #f0fdf4;
+            border: 1px solid #86efac;
+            border-radius: 8px;
+            padding: 1rem 1.25rem;
+            margin-bottom: 1.5rem;
+        }
+        .secret-row {
+            display: flex;
+            align-items: center;
+            gap: 0.75rem;
+            margin-top: 0.5rem;
+        }
+        .secret-row code {
+            flex: 1;
+            padding: 0.5rem 0.75rem;
+            background: #fff;
+            border: 1px solid #cbd5e1;
+            border-radius: 6px;
+            word-break: break-all;
+            font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        }
+        .card-panel {
+            background: var(--bg-secondary, #fff);
+            border: 1px solid var(--border, #e2e8f0);
+            border-radius: 8px;
+            padding: 1.25rem;
+            margin-bottom: 1.5rem;
+        }
+        .create-grid {
+            display: grid;
+            grid-template-columns: 1fr 1fr 1fr auto;
+            gap: 0.75rem;
+            align-items: end;
+        }
+        @media (max-width: 720px) {
+            .create-grid {
+                grid-template-columns: 1fr;
+            }
+        }
+    </style>
+</head>
+<body>
+    <main class="container">
+        <div class="tokens-wrap">
+            <div class="tokens-header">
+                <div class="tokens-brand">
+                    <img src="{{ branding.logo_url if branding and branding.logo_url else '/static/img/evc-ava.svg' }}" alt="Team Relay" width="32" height="32">
+                    <span>{{ branding.name if branding and branding.name else 'Team Relay' }} &mdash; Account Tokens</span>
+                </div>
+                <div class="tokens-nav">
+                    <span class="text-muted">{{ user.email }}</span>
+                    <a href="/connect">Connect Device</a>
+                    <form method="POST" action="/connect/logout" style="display:inline;margin:0;">
+                        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                        <button type="submit" class="btn-secondary" style="padding:0.25rem 0.6rem;font-size:0.85rem;">Logout</button>
+                    </form>
+                </div>
+            </div>
+
+            {% if flash_message %}
+            <div class="alert alert-success">{{ flash_message }}</div>
+            {% endif %}
+
+            {% if error %}
+            <div class="alert alert-danger">{{ error }}</div>
+            {% endif %}
+
+            {% if created_key %}
+            <div class="secret-box">
+                <strong>New Agent Key created</strong> for <em>{{ created_key_share }}</em> ({{ created_key_label }}).
+                Copy it now &mdash; it will not be shown again.
+                <div class="secret-row">
+                    <code id="created-agent-key">{{ created_key }}</code>
+                    <button type="button" class="btn-primary" onclick="copyCreatedKey(this)">Copy</button>
+                </div>
+            </div>
+            <script>
+                function copyCreatedKey(btn) {
+                    var el = document.getElementById('created-agent-key');
+                    if (!el) return;
+                    navigator.clipboard.writeText(el.textContent.trim()).then(function() {
+                        btn.textContent = 'Copied';
+                        setTimeout(function() { btn.textContent = 'Copy'; }, 2000);
+                    });
+                }
+            </script>
+            {% endif %}
+
+            <div class="card-panel">
+                <h2>Active Connected Keys</h2>
+                {% if not keys %}
+                <p class="text-muted">No active agent keys yet.</p>
+                {% else %}
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Label</th>
+                            <th>Share</th>
+                            <th>Scopes</th>
+                            <th>Created</th>
+                            <th>Last Used</th>
+                            <th>Action</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {% for k in keys %}
+                        <tr>
+                            <td>{{ k.label }}</td>
+                            <td>{{ k.share_name }} <span class="text-muted">({{ k.share_kind }})</span></td>
+                            <td>{{ k.scopes | join(', ') }}</td>
+                            <td>{{ k.created_at.strftime('%Y-%m-%d %H:%M') if k.created_at else '-' }}</td>
+                            <td>{{ k.last_used_at.strftime('%Y-%m-%d %H:%M') if k.last_used_at else 'Never' }}</td>
+                            <td>
+                                <form method="POST" action="/account/tokens/{{ k.id }}/revoke" style="margin:0;">
+                                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                                    <button type="submit" class="btn-danger" style="padding:0.25rem 0.65rem;font-size:0.85rem;">Revoke</button>
+                                </form>
+                            </td>
+                        </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+                {% endif %}
+            </div>
+
+            <div class="card-panel">
+                <h2>Create Agent Key Manually</h2>
+                {% if not shares %}
+                <p class="text-muted">You do not own any shares yet.</p>
+                {% else %}
+                <form method="POST" action="/account/tokens/create" class="create-grid">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                    <div>
+                        <label for="share_id">Share</label>
+                        <select id="share_id" name="share_id" required>
+                            {% for share in shares %}
+                            <option value="{{ share.id }}">{{ share.path or share.vault_name or 'Root' }} ({{ share.kind.value }})</option>
+                            {% endfor %}
+                        </select>
+                    </div>
+                    <div>
+                        <label for="label">Label</label>
+                        <input type="text" id="label" name="label" placeholder="e.g. BB Plugin" maxlength="255" required>
+                    </div>
+                    <div>
+                        <label for="scope_mode">Scopes</label>
+                        <select id="scope_mode" name="scope_mode">
+                            <option value="read_write" selected>Read &amp; Write</option>
+                            <option value="read">Read only</option>
+                        </select>
+                    </div>
+                    <div>
+                        <button type="submit" class="btn-primary">Create key</button>
+                    </div>
+                </form>
+                {% endif %}
+            </div>
+        </div>
+    </main>
+</body>
+</html>

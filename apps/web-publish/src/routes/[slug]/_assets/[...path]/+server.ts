@@ -27,7 +27,7 @@ function upstreamErrorResponse(status: number): Response {
 	return new Response('Upstream error', { status: 502 });
 }
 
-export const GET: RequestHandler = async ({ params, request, url }) => {
+export const GET: RequestHandler = async ({ params, request, url, cookies }) => {
 	const { slug, path } = params;
 
 	// Forward cookies for auth (protected/private shares)
@@ -36,6 +36,11 @@ export const GET: RequestHandler = async ({ params, request, url }) => {
 	if (cookie) headers['Cookie'] = cookie;
 	const auth = request.headers.get('authorization');
 	if (auth) headers['Authorization'] = auth;
+	// The OAuth callback stores the user's JWT in the auth_token cookie, which
+	// the CP does not read (it reads Bearer or its own access_token cookie):
+	// turn it into a Bearer so an owner/member sees private-note images (d21c9e3a).
+	const authToken = cookies?.get('auth_token');
+	if (!auth && authToken) headers['Authorization'] = `Bearer ${authToken}`;
 	// Forward agent_key query param for private share auth
 	const agentKey = url.searchParams.get('agent_key');
 	if (agentKey) headers['X-Agent-Key'] = agentKey;

@@ -4,7 +4,19 @@ import uuid
 from datetime import datetime, timezone
 from enum import Enum
 
-from sqlalchemy import JSON, DateTime, ForeignKey, Index, String, Text, UniqueConstraint, func, text
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    func,
+    text,
+)
 from sqlalchemy import Enum as PgEnum
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
@@ -424,8 +436,37 @@ class UserOAuthAccount(Base, TimestampMixin):
     name: Mapped[str | None] = mapped_column(String(255), nullable=True)
     picture_url: Mapped[str | None] = mapped_column(Text, nullable=True)
 
+    # Explicit recovery adds a sign-in method, not a new source of privileges.
+    profile_sync_allowed: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default="true"
+    )
+
     user: Mapped["User"] = relationship(back_populates="oauth_accounts")
     provider: Mapped["OAuthProvider"] = relationship(back_populates="user_accounts")
+
+
+class OAuthLinkAttempt(Base):
+    """One-use, session-bound proof for explicitly adding an OIDC identity."""
+
+    __tablename__ = "oauth_link_attempts"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    state_hash: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    provider_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("oauth_providers.id", ondelete="CASCADE"), nullable=False
+    )
+    provider_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    session_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    nonce: Mapped[str] = mapped_column(String(64), nullable=False)
+    verifier_encrypted: Mapped[str | None] = mapped_column(Text, nullable=True)
+    redirect_uri: Mapped[str] = mapped_column(String(1000), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, index=True
+    )
+    consumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class PasswordResetToken(Base):
@@ -812,6 +853,40 @@ class BillingWebhookEvent(Base):
         server_default=func.now(),
         nullable=False,
     )
+
+
+class DeviceAuthSession(Base, TimestampMixin):
+    """RFC 8628 Device Authorization Flow session.
+
+    Stores only sha256(device_code) and an encrypted one-time payload of minted
+    agent keys. The encrypted payload is wiped immediately upon first successful
+    poll, denial, or expiration.
+    """
+
+    __tablename__ = "device_auth_sessions"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    device_code_hash: Mapped[str] = mapped_column(
+        String(64), unique=True, nullable=False, index=True
+    )
+    user_code: Mapped[str] = mapped_column(String(16), unique=True, nullable=False, index=True)
+    client_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    device_label: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    created_ip: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    requested_scopes: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="pending")
+    user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
+    approved_payload_encrypted: Mapped[str | None] = mapped_column(Text, nullable=True)
+    issued_key_ids: Mapped[str | None] = mapped_column(Text, nullable=True)
+    interval_seconds: Mapped[int] = mapped_column(Integer, nullable=False, default=5)
+    last_polled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    consumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class RelayDocBinding(Base):

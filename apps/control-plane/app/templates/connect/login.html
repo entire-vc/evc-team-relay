@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{{ branding.name if branding and branding.name else 'Team Relay' }} - Sign In</title>
+    <link rel="icon" type="image/svg+xml" href="/static/img/evc-ava.svg">
+    <link rel="stylesheet" href="/static/css/admin.css">
+    <style>
+        .login-brand {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: 0.75rem;
+            margin-bottom: 1.5rem;
+        }
+        .login-brand img {
+            border-radius: 8px;
+        }
+        .login-brand span {
+            font-size: 1.5rem;
+            font-weight: 600;
+            color: var(--text);
+        }
+        .btn-full {
+            width: 100%;
+            text-align: center;
+            display: block;
+            margin-bottom: 0.5rem;
+            box-sizing: border-box;
+        }
+        .login-divider {
+            display: flex;
+            align-items: center;
+            text-align: center;
+            color: var(--text-muted, #888);
+            margin: 1rem 0;
+        }
+        .login-divider::before,
+        .login-divider::after {
+            content: "";
+            flex: 1;
+            border-bottom: 1px solid var(--border, #ddd);
+        }
+        .login-divider span {
+            padding: 0 0.75rem;
+            font-size: 0.85rem;
+        }
+    </style>
+</head>
+<body>
+    <div class="login-container">
+        <div class="login-card">
+            <div class="login-brand">
+                <img src="{{ branding.logo_url if branding and branding.logo_url else '/static/img/evc-ava.svg' }}" alt="Team Relay" width="44" height="44">
+                <span>{{ branding.name if branding and branding.name else 'Team Relay' }}</span>
+            </div>
+            <h1>Sign in to connect</h1>
+
+            {% if error %}
+            <div class="alert alert-danger">
+                {{ error }}
+            </div>
+            {% endif %}
+
+            {% if oauth_providers %}
+            {% for provider in oauth_providers %}
+            <!-- authorize_url built from trusted get_base_url() + quote()d query params -->
+            <!-- nosemgrep: generic.html-templates.security.var-in-href.var-in-href -->
+            <a href="{{ provider.authorize_url }}" class="btn btn-primary btn-full">
+                Sign in with {{ provider.display_name }}
+            </a>
+            {% endfor %}
+            <div class="login-divider">
+                <span>or</span>
+            </div>
+            {% endif %}
+
+            <form method="POST" action="/connect/login">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="next" value="{{ next_path }}">
+
+                <label for="email">Email</label>
+                <input type="email" id="email" name="email" required autofocus
+                       placeholder="you@example.com" value="{{ email or '' }}">
+
+                <label for="password">Password</label>
+                <input type="password" id="password" name="password" required
+                       placeholder="Enter your password">
+
+                <button type="submit" class="btn-full">Sign in</button>
+            </form>
+        </div>
+    </div>
+</body>
+</html>

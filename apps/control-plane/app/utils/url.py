@@ -85,3 +85,24 @@ def build_admin_oauth_urls(base_url: str, oauth_provider_name: str) -> dict[str,
         f"&return_url={quote(admin_return_url, safe='')}"
     )
     return {"oauth_authorize_url": oauth_authorize_url}
+
+
+def build_connect_oauth_url(
+    base_url: str,
+    oauth_provider_name: str,
+    next_path: str,
+) -> str:
+    """Build the OAuth authorize URL for /connect or /account/tokens login.
+
+    `next_path` must already be sanitized to a relative /connect or /account path.
+    All query parameters are percent-encoded with quote() so nothing can break out
+    of the href or query string.
+    """
+    safe_provider = quote(oauth_provider_name, safe="")
+    oauth_callback_url = f"{base_url}/v1/auth/oauth/{safe_provider}/callback"
+    connect_return_url = f"{base_url}/connect/oauth/complete?next={quote(next_path, safe='')}"
+    return (
+        f"{base_url}/v1/auth/oauth/{safe_provider}/authorize"
+        f"?redirect_uri={quote(oauth_callback_url, safe='')}"
+        f"&return_url={quote(connect_return_url, safe='')}"
+    )

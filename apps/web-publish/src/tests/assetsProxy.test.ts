@@ -187,3 +187,21 @@ describe('GET /[slug]/_assets/[...path] — upstream error status mapping (#d0e3
 		expect(text).not.toContain('internal_share_id');
 	});
 });
+
+describe('GET /[slug]/_assets/[...path] — signed-in user token (d21c9e3a)', () => {
+	afterEach(() => {
+		vi.unstubAllGlobals();
+	});
+
+	it('turns the auth_token cookie into a Bearer header for CP', async () => {
+		const event = makeEvent(null);
+		const response = await GET({
+			...event,
+			cookies: { get: (k: string) => (k === 'auth_token' ? 'member-jwt' : undefined) }
+		} as never);
+
+		expect(response.status).toBe(200);
+		const init = vi.mocked(fetch).mock.calls[0][1] as RequestInit;
+		expect((init.headers as Record<string, string>)['Authorization']).toBe('Bearer member-jwt');
+	});
+});

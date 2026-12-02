@@ -1,6 +1,6 @@
 import { error } from '@sveltejs/kit';
 import { EMBED_TOKEN_SECRET, WEB_PUBLISH_AGENT_KEY } from '$app/env/private';
-import { getShareBySlug, validateSession, validateUserToken, getFolderFileContent, ShareNotFoundError } from '#lib/api.js';
+import { getShareBySlug, validateSession, validateUserToken, getFolderFileContent, ShareNotFoundError, ShareAuthRejectedError } from '#lib/api.js';
 import { slugifyPath, hyphenatePath } from '#lib/file-tree.js';
 import { verifyEmbedToken } from '#lib/embed-token.js';
 import { renderMarkdown } from '#lib/markdown.js';
@@ -33,7 +33,7 @@ export const load: PageServerLoad = async ({ params, cookies, url }) => {
 
 	try {
 		// Fetch folder share metadata from Control Plane
-		const share = await getShareBySlug(slug, resolvedAgentKey, cookies.get('web_session'));
+		const share = await getShareBySlug(slug, resolvedAgentKey, cookies.get('web_session'), cookies.get('auth_token'));
 
 		if (share.kind !== 'folder') {
 			throw error(404, 'Not a folder share');
@@ -95,6 +95,9 @@ export const load: PageServerLoad = async ({ params, cookies, url }) => {
 			const fileContent = await getFolderFileContent(slug, originalPath, sessionToken, authToken, resolvedAgentKey);
 			content = fileContent.content || '# Content not available\n\nThis file has not been synced yet.';
 		} catch (fetchError) {
+			// A rejected user token is an auth answer, not a missing file: let the
+			// outer catch turn it into a 401 (sign in) instead of the placeholder.
+			if (fetchError instanceof ShareAuthRejectedError) throw fetchError;
 			content = `# ${file.name}\n\n> **Content not yet synced**`;
 		}
 
@@ -116,6 +119,9 @@ export const load: PageServerLoad = async ({ params, cookies, url }) => {
 		};
 	} catch (err) {
 		if (err && typeof err === 'object' && 'status' in err) throw err;
+		if (err instanceof ShareAuthRejectedError) {
+			throw error(401, 'Authentication required');
+		}
 		if (err instanceof ShareNotFoundError) {
 			console.error('Share not found:', err);
 			throw error(404, 'File not found');

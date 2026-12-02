@@ -689,6 +689,8 @@ async def create_checkout_session(
     payload: dict[str, Any],
     db: Any,
     user: Any,
+    *,
+    browser_return_url: str | None = None,
 ) -> dict[str, Any]:
     """Create a checkout session for plan upgrade.
 
@@ -697,6 +699,7 @@ async def create_checkout_session(
         payload: Dict with product_id and optional price_id
         db: Database session
         user: User model instance
+        browser_return_url: Trusted account return URL; omitted for plugin checkout
 
     Returns:
         Dict with checkout_url and subscription_id
@@ -711,7 +714,9 @@ async def create_checkout_session(
         "user_id": casdoor_id,
         "product_id": payload.get("product_id"),
         "price_id": payload.get("price_id"),
-        "return_url": settings.billing_return_url or payload.get("return_url", ""),
+        "return_url": browser_return_url
+        or settings.billing_return_url
+        or payload.get("return_url", ""),
         "idempotency_key": payload.get("idempotency_key") or str(uuid.uuid4()),
         "metadata": payload.get("metadata", {}),
     }

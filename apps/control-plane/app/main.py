@@ -13,13 +13,16 @@ from sqlalchemy.exc import DataError, IntegrityError, OperationalError, SQLAlche
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.api.routers import (
+    account_ui,
     admin,
     admin_ui,
     agent_keys,
     auth,
     billing,
     billing_webhooks,
+    connect_ui,
     dashboard,
+    device_auth,
     health,
     invites,
     keys,
@@ -41,7 +44,7 @@ from app.core.ratelimit import rate_limit_key
 from app.db.session import get_sessionmaker
 from app.middleware import errors, logging
 from app.middleware.metrics import PrometheusMiddleware
-from app.services import auth_service
+from app.services import auth_service, device_auth_service
 from app.services.billing_service import LimitExceededError, VisibilityNotAllowedError
 from app.workers import metrics_worker, retention_worker
 
@@ -159,10 +162,15 @@ Get a token by calling `POST /auth/login` with valid credentials.
     # Billing callback page (SSR, public — no /v1 prefix, matches plugin deep-link)
     app.include_router(billing.callback_router)
 
+    # User-facing Device Flow /connect and /account/tokens pages (SSR, no /v1 prefix)
+    app.include_router(connect_ui.router)
+    app.include_router(account_ui.router)
+
     # Register v1 API routers
     app.include_router(health.router, prefix="/v1")
     app.include_router(server.router, prefix="/v1")
     app.include_router(auth.router, prefix="/v1")
+    app.include_router(device_auth.router, prefix="/v1")  # RFC 8628 Device Authorization Flow
     app.include_router(oauth.router, prefix="/v1")  # OAuth/OIDC authentication
     app.include_router(users.router, prefix="/v1")
     app.include_router(admin.router, prefix="/v1")
@@ -176,6 +184,7 @@ Get a token by calling `POST /auth/login` with valid credentials.
     app.include_router(billing.router, prefix="/v1")  # Billing API (enterprise edition)
     app.include_router(web.router)  # Web publishing public API (prefix included)
     app.include_router(agent_keys.router)  # Agent key management (prefix included)
+    app.include_router(agent_keys.self_router)  # Agent key self-revoke (prefix included)
     app.include_router(webhooks.router)  # Webhooks API (prefix included)
     app.include_router(webhooks.admin_router)  # Admin webhooks API (prefix included)
     app.include_router(billing_webhooks.router)  # Billing Service webhooks (prefix included)
@@ -324,6 +333,20 @@ Get a token by calling `POST /auth/login` with valid credentials.
     async def _stop_retention_cleanup() -> None:
         """Cancel background retention cleanup loop on shutdown."""
         task = getattr(app.state, "retention_task", None)
+        if task is not None:
+            task.cancel()
+
+    @app.on_event("startup")
+    async def _start_device_auth_sweeper() -> None:
+        """Launch background device-auth sweeper loop (60s interval)."""
+        app.state.device_auth_sweeper_task = asyncio.create_task(
+            device_auth_service.run_device_auth_sweeper()
+        )
+
+    @app.on_event("shutdown")
+    async def _stop_device_auth_sweeper() -> None:
+        """Cancel background device-auth sweeper loop on shutdown."""
+        task = getattr(app.state, "device_auth_sweeper_task", None)
         if task is not None:
             task.cancel()
 

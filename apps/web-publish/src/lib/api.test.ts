@@ -6,7 +6,8 @@ import {
 	validateSession,
 	getFolderFileContent,
 	getSitemapXml,
-	ShareNotFoundError
+	ShareNotFoundError,
+	ShareAuthRejectedError
 } from './api.js';
 
 // ---------------------------------------------------------------------------
@@ -110,6 +111,44 @@ describe('getShareBySlug', () => {
 
 		const result = await getShareBySlug('my-share');
 		expect(result.web_slug).toBe('my-share');
+	});
+
+	it('sends the signed-in user token as a Bearer header (d21c9e3a)', async () => {
+		let capturedHeaders: Record<string, string> = {};
+		vi.stubGlobal(
+			'fetch',
+			vi.fn((_url: string, init?: RequestInit) => {
+				capturedHeaders = (init?.headers as Record<string, string>) || {};
+				return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }));
+			})
+		);
+
+		await getShareBySlug('my-share', undefined, undefined, 'user-jwt');
+		expect(capturedHeaders['Authorization']).toBe('Bearer user-jwt');
+	});
+
+	it('throws ShareAuthRejectedError when CP rejects the user token with 401 (d21c9e3a)', async () => {
+		vi.stubGlobal(
+			'fetch',
+			vi.fn(() => Promise.resolve(new Response('unauthorized', { status: 401 })))
+		);
+
+		await expect(getShareBySlug('my-share', undefined, undefined, 'stale-jwt')).rejects.toBeInstanceOf(
+			ShareAuthRejectedError
+		);
+		await expect(getShareBySlug('my-share')).rejects.not.toBeInstanceOf(ShareAuthRejectedError);
+	});
+
+	it('getFolderFileContent throws ShareAuthRejectedError on a 401 for a sent user token', async () => {
+		vi.stubGlobal(
+			'fetch',
+			vi.fn(() => Promise.resolve(new Response('unauthorized', { status: 401 })))
+		);
+
+		await expect(getFolderFileContent('my-share', 'a.md', undefined, 'stale-jwt')).rejects.toBeInstanceOf(
+			ShareAuthRejectedError
+		);
+		await expect(getFolderFileContent('my-share', 'a.md')).rejects.not.toBeInstanceOf(ShareAuthRejectedError);
 	});
 
 	it('sends agent key as the X-Agent-Key header, never a query param (TR-14)', async () => {

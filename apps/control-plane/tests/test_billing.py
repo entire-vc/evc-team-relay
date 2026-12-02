@@ -2078,6 +2078,8 @@ class TestBillingClientServiceIdConfigurable:
             kwargs["service_id"] = service_id
         client = BillingClient(**kwargs)
         client._client._transport = httpx.MockTransport(handler)
+        # Environment proxy mounts must not bypass the mocked HTTP boundary.
+        client._client._mounts.clear()
         return client, captured
 
     @pytest.mark.asyncio
@@ -2233,6 +2235,7 @@ class TestBillingClientScopedJWT:
             **kw,
         )
         client._client._transport = httpx.MockTransport(handler)
+        client._client._mounts.clear()
         return client, captured
 
     @pytest.mark.asyncio
@@ -2302,6 +2305,7 @@ class TestBillingClientScopedJWT:
         client._client._transport = httpx.MockTransport(
             lambda r: (captured.append(r), httpx.Response(200, json={}))[1]
         )
+        client._client._mounts.clear()
         await client.get_products()
         assert captured[0].headers["Authorization"] == "Bearer tok"
 
