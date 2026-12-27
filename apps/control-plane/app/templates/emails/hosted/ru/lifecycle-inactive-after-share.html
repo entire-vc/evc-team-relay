@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+{% block title %}Два сценария Team Relay{% endblock %}
+{% block preheader %}Как подключить Claude Code / Cursor к общей папке Obsidian или опубликовать заметку по ссылке.{% endblock %}
+{% block header_link %}<a href="https://teamrelay.ru/publishing/" style="color:#C4B5FD;text-decoration:none;font-weight:600;">Веб-публикация &rarr;</a>{% endblock %}
+{% block content %}
+<h1 style="margin:0 0 12px;font-size:21px;line-height:1.3;color:#111827;">Общая папка создана &mdash; два следующих шага для команды</h1>
+  <p style="margin:0 0 16px;color:#374151;">
+    Здравствуйте, {{ name }}! Вы создали общую папку в Team Relay, но новых изменений пока нет. Вот две возможности, которые обычно дают команде максимальный эффект:
+  </p>
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:0 0 12px;border:1px solid #DDD6FE;border-radius:10px;background:#F5F0FE;">
+    <tr>
+      <td style="padding:16px 20px;">
+        <div style="font-size:14.5px;font-weight:700;color:#111827;margin-bottom:4px;">1. Подключите AI-агентов через MCP</div>
+        <div style="font-size:13.5px;line-height:1.55;color:#4B5563;">Claude Code и Cursor смогут читать актуальные спеки и регламенты напрямую из вашей базы Obsidian с разграничением прав.</div>
+      </td>
+    </tr>
+  </table>
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:0 0 20px;border:1px solid #DDD6FE;border-radius:10px;background:#F5F0FE;">
+    <tr>
+      <td style="padding:16px 20px;">
+        <div style="font-size:14.5px;font-weight:700;color:#111827;margin-bottom:4px;">2. Публикуйте заметки по веб-ссылке</div>
+        <div style="font-size:13.5px;line-height:1.55;color:#4B5563;">Отправляйте клиентам и коллегам аккуратные веб-страницы прямо из Obsidian &mdash; при желании с защитой паролем.</div>
+      </td>
+    </tr>
+  </table>
+  <table role="presentation" class="cta-table" cellpadding="0" cellspacing="0" border="0" style="margin:24px 0;"><tr><td style="border-radius:8px;background-color:#7C3AED;"><a class="cta-btn" href="https://teamrelay.ru/agents/" target="_blank" rel="noopener noreferrer" style="display:inline-block;padding:12px 24px;font-size:15px;font-weight:600;color:#FFFFFF;text-decoration:none;border-radius:8px;">Посмотреть сценарии работы &rarr;</a></td></tr></table>
+  <p style="margin:0;font-size:14px;color:#4B5563;">
+    Если что-то мешает внедрить Team Relay в команде &mdash; ответьте на это письмо, разберём ваш сценарий.
+  </p>
+{% endblock %}
+{% block footer_note %}Поддержка: <a href="mailto:to@teamrelay.ru" style="color:#7C3AED;text-decoration:none;font-weight:600;">to@teamrelay.ru</a>{% endblock %}
+{% block footer_detail %}<a href="https://{{ unsubscribe_url | hosted_link_target }}" style="color:#64748B;text-decoration:underline;">Отписаться от советов по настройке</a>{% endblock %}

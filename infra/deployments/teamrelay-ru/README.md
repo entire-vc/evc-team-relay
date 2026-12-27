@@ -106,3 +106,44 @@ value would override it anyway.
 
 `check-drift.py` in this directory compares the live host config against
 this repo. Run manually or via cron; see the script's own `--help`.
+
+## Contact intake on teamrelay.ru
+
+The production route stays in the pre-cutover `legacy` mode until the deployment operator
+authorizes the transition. Merging this configuration does not activate the
+local receiver. Apply the migration before switching and confirm the control
+plane points to the Russian deployment's own PostgreSQL. Use the existing
+RU deployment configuration and recreate a service when its environment
+changes.
+
+| Phase | `TEAMRELAY_CONTACT_ROUTE` (Caddy) | `CONTACT_INTAKE_ENABLED` (control plane) | `/api/contact` |
+| --- | --- | --- | --- |
+| Before cutover (defaults) | `legacy` | `false` | Existing intake |
+| During cutover or intake off | `local` | `false` | HTTP 503 |
+| Local intake | `local` | `true` | `control-plane:8000/v1/contact` |
+| Rollback | `disabled` | `false` | HTTP 503 at Caddy |
+
+After approval, persist `TEAMRELAY_CONTACT_ROUTE=local` and recreate Caddy
+with intake still off. Confirm HTTP 503 and verify the configured proxy target.
+Then set `CONTACT_INTAKE_ENABLED=true`, recreate the control plane, and check
+the form with a synthetic application. The local mode returns HTTP 503 if
+the control plane or its PostgreSQL is unavailable.
+
+Rollback starts by persisting `TEAMRELAY_CONTACT_ROUTE=disabled` and
+recreating Caddy, then setting `CONTACT_INTAKE_ENABLED=false` and recreating
+the control plane. Keep the Caddy setting explicit after cutover, including
+during config regeneration and recovery. The safe rollback uses the Caddyfile
+version with the disabled route and leaves the migration and stored applications
+in place.
+
+The browser sends the `context-v1` JSON contract and retries
+with the same `request_id`. The local response is HTTP 200 with
+`{ok:true,status:"accepted",request_id,crm_id}` after a successful commit.
+The legacy JSON field `crm_id` carries the UUID of that PostgreSQL row.
+The receiver retains the validated submission and its consent. It omits
+analytics attribution, the network address, and the user-agent. An unchanged
+retry returns the same number. Changing submission fields with the same
+request ID returns HTTP 409. GET with the request ID and allowed Origin can
+retrieve the receipt. Each address can make 10 POSTs and 60 receipt lookups
+per minute on the single control-plane process. A filled `website` field
+produces the contract's failed receipt without a database write.

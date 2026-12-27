@@ -33,6 +33,8 @@ COMPONENTS = {
         "browser-budget-svelte",
     ),
 }
+ROOT_EXCEPTIONS = ("apps", "README.md")
+
 NON_RUNTIME = (
     "tests",
     "docs",
@@ -242,6 +244,43 @@ class CIRules(unittest.TestCase):
         ):
             self.assert_components([path], set(COMPONENTS))
 
+    def test_root_readme_keeps_common_checks_and_mixed_diffs(self):
+        scoped = ["README.md"]
+        self.assert_components(scoped, set())
+        self.assertFalse(selected(self.config, "test-python-faults", scoped, context()))
+        for job in (
+            "hold-gate",
+            "ci-rules-contract",
+            "topology-gate",
+            "release-smoke-contract",
+            "artifact-relocation-contract",
+            "semgrep-security",
+            "trivy-security",
+        ):
+            with self.subTest(job=job):
+                self.assertTrue(selected(self.config, job, scoped, context()))
+        self.assertFalse(selected(self.config, "caddyfile-validate", scoped, context()))
+        self.assertTrue(
+            selected(self.config, "caddyfile-validate", scoped + ["infra/Caddyfile"], context())
+        )
+        self.assert_components(scoped + ["apps/control-plane/README.md"], {"control-plane"})
+        self.assert_components(scoped + ["apps/relay-server/crates/relay/README.md"], {"relay-server"})
+        self.assert_components(scoped + ["apps/web-publish/README.md"], {"web-publish"})
+        for component in COMPONENTS:
+            with self.subTest(component=component):
+                self.assert_components(scoped + [f"apps/{component}/src/code"], {component})
+                self.assert_components([f"apps/{component}/README.md"], {component})
+                # Rename diffs include both paths, in either direction.
+                self.assert_components(["old-readme.md", "README.md"], set(COMPONENTS))
+                self.assert_components(["README.md", "new-readme.md"], set(COMPONENTS))
+        for path in ("README.md/sub/file", "README.md.backup", "docs/guide.md", "uv.lock", "scripts/tool.py"):
+            self.assert_components(scoped + [path], set(COMPONENTS))
+        for ctx in (context("push"), context("push", "main"), context("schedule", "main"), context("web", "main")):
+            self.assert_components(scoped, set(COMPONENTS), ctx)
+        self.assertFalse(
+            selected(self.config, "trigger:prod-team-relay", scoped, context("push", "main"))
+        )
+
     def test_main_manual_schedule_api_new_branch_are_full(self):
         for ctx in (
             context("push", "main"),
@@ -269,6 +308,23 @@ class CIRules(unittest.TestCase):
         self.assertFalse(selected(config, "pipeline", [], context("push", before="0" * 40)))
         self.assertTrue(selected(config, "pipeline", [], context("push", "main")))
         self.assertTrue(selected(config, "pipeline", [], context()))
+
+    def test_workflow_skips_draft_mrs_unless_explicitly_requested(self):
+        config = {"pipeline": {"rules": self.config["workflow"]["rules"]}}
+        for draft in ("true", "false", ""):
+            for override in ("", "0", "true", "1"):
+                with self.subTest(draft=draft, override=override):
+                    ctx = context(branch="")
+                    ctx.update(CI_MERGE_REQUEST_DRAFT=draft, RUN_DRAFT_CI=override)
+                    self.assertEqual(
+                        selected(config, "pipeline", [], ctx),
+                        draft != "true" or override == "1",
+                    )
+        for source in ("web", "schedule", "api", "push"):
+            with self.subTest(source=source):
+                ctx = context(source, "main")
+                ctx.update(CI_MERGE_REQUEST_DRAFT="true")
+                self.assertTrue(selected(config, "pipeline", [], ctx))
 
     def test_deploy_runtime_and_test_scope(self):
         skip = [
@@ -338,7 +394,7 @@ class CIRules(unittest.TestCase):
 
     def test_glob_complements_with_independent_semantic_oracle(self):
         randomizer = random.Random(451)
-        for names in (("apps",), tuple(COMPONENTS), NON_RUNTIME):
+        for names in (ROOT_EXCEPTIONS, tuple(COMPONENTS), NON_RUNTIME):
             segments = set(names) | {".", "..", ".hidden", "unknown", "new-runtime"}
             for name in names:
                 for length in range(1, len(name) + 1):
@@ -366,9 +422,10 @@ class CIRules(unittest.TestCase):
         for component, jobs in COMPONENTS.items():
             expected = [
                 f"apps/{component}/**/*",
-                complement(("apps",)),
+                complement(ROOT_EXCEPTIONS),
                 "apps/" + complement(tuple(COMPONENTS)),
                 "{apps," + ",".join("apps/" + name for name in COMPONENTS) + "}",
+                "README.md/**/*",
             ]
             for job in jobs:
                 self.assertEqual(self.config[job]["rules"][-1]["changes"], expected)
@@ -444,6 +501,18 @@ class CIRules(unittest.TestCase):
         self.assertFalse(bridge["interruptible"])
         self.assertEqual(bridge["trigger"], {"project": "entire-vc/deploy", "branch": "main"})
         self.assertIn("workflow_dispatch", self.deploy["on"])
+
+    def test_deploy_bridge_forwards_exact_source_identity(self):
+        bridge = self.config["trigger:prod-team-relay"]
+        self.assertEqual(
+            bridge["variables"],
+            {
+                "DEPLOY_TEAM_RELAY": "1",
+                "TEAM_RELAY_SOURCE_SHA": "$CI_COMMIT_SHA",
+                "TEAM_RELAY_SOURCE_PIPELINE_ID": "$CI_PIPELINE_ID",
+                "TEAM_RELAY_SOURCE_PROJECT_PATH": "$CI_PROJECT_PATH",
+            },
+        )
 
     def assert_daily_isolation_contract(self, config):
         serial = shlex.split(" ".join(config["test-python"]["script"]))

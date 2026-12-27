@@ -103,7 +103,7 @@ async def schedule_cancellation_deletion(db: Session, user: User) -> None:
     )
 
 
-async def cancel_scheduled_deletion(db: Session, user: User) -> None:
+async def cancel_scheduled_deletion(db: Session, user: User, *, commit: bool = True) -> None:
     """Called on a webhook implying an active subscription (created/activated/
     renewed/updated): abort a pending deletion if the user resubscribed.
     """
@@ -117,12 +117,12 @@ async def cancel_scheduled_deletion(db: Session, user: User) -> None:
 
     row.state = "cancelled"
     db.add(row)
-    db.commit()
-
-    logger.info(
-        "Cancellation-deletion aborted (resubscribed)",
-        extra={"user_id": str(user.id)},
-    )
+    if commit:
+        db.commit()
+        logger.info(
+            "Cancellation-deletion aborted (resubscribed)",
+            extra={"user_id": str(user.id)},
+        )
 
 
 async def process_cancellation_deletions(db: Session) -> int:

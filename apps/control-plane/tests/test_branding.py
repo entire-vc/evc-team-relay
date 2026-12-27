@@ -27,8 +27,7 @@ def _set_origin(cors_origin: str) -> None:
 
     A test asserting against an origin it named itself is testing behavior;
     a test asserting against whatever config.py's Field default happens to
-    be is testing that default, not the resolution logic — flagged by
-    Daedalus's review on #5f51a2dd MR !269. Also clears
+    be is testing that default, not the resolution logic. Also clears
     CONTROL_PLANE_PUBLIC_URL so the test genuinely exercises the fallback
     path rather than incidentally reading a real value some other test (or
     the host environment) left behind.
@@ -61,7 +60,7 @@ def test_server_info_includes_branding(client):
         assert "favicon_url" in branding
 
         # Default values should be present, and absolutized against this
-        # instance's own origin (#5f51a2dd) — never bare relative paths,
+        # instance's own origin — never bare relative paths,
         # which a client with no page to resolve against (the Obsidian
         # plugin) can't use at all.
         assert branding["name"] == "Relay Server"
@@ -166,7 +165,7 @@ def test_admin_update_branding_reflected_in_server_info(client):
     assert data["logo_url"] == "/custom-logo.svg"
 
     # Check server info — get_branding() DOES absolutize a stored relative
-    # URL (#5f51a2dd), since this is the read path an external client
+    # URL, since this is the read path an external client
     # (the Obsidian plugin, no page of its own) actually consumes.
     response = client.get("/server/info")
     assert response.status_code == 200
@@ -329,7 +328,7 @@ def test_branding_defaults_when_no_settings_exist(client):
 
 
 # ---------------------------------------------------------------------------
-# #5f51a2dd — logo_url/favicon_url must be absolute, and per-host: an
+# logo_url/favicon_url must be absolute, and per-host: an
 # instance's branding URLs must point at ITS OWN origin, not whichever
 # origin happened to be the default. This is the actual reported bug: a
 # second instance (teamrelay.ru) that never explicitly set branding URLs
@@ -403,7 +402,7 @@ class TestBrandingAbsoluteUrls:
 
 
 # ---------------------------------------------------------------------------
-# #5f51a2dd, Daedalus's MR !269 review: CORS_ALLOWED_ORIGINS-only was wrong.
+# CORS_ALLOWED_ORIGINS alone did not cover custom public URLs.
 # It "worked" on tr.entire.vc only because config.py's Field default happens
 # to equal that host's real domain — relay-host's actual .env has no CORS/
 # ORIGIN key at all (same live measurement as #08e44245). The correct primary

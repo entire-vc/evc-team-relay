@@ -4,8 +4,8 @@ Syncs TR users to Listmonk list 8 (team-relay-users). Runs two modes:
 - Event-driven: polls users.created_at cursor for new registrations.
 - Nightly reconcile: full backfill of all active users.
 
-Subscribers are skipped if user_email_preferences.lifecycle_emails = false
-(missing row treated as true per lifecycle plan). Attributes stored per
+Test recipients and users with lifecycle_emails = false are skipped.
+A missing preference row is treated as opt-in. Attributes stored per
 subscriber: casdoor (bool), registered_at (ISO), has_share (bool).
 """
 
@@ -20,6 +20,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.core.logging import get_logger
+from app.services.email_suppression import is_suppressed_test_email
 
 logger = get_logger(__name__)
 
@@ -123,7 +124,7 @@ class ListmonkService:
     ) -> bool:
         """Upsert one subscriber into the Listmonk list.
 
-        Returns True if synced, False if skipped due to opt-out.
+        Returns True if synced, False if skipped due to opt-out or suppression.
         """
         if not lifecycle_emails_on:
             logger.debug("Skipping %s — lifecycle_emails=false", email)
@@ -138,9 +139,11 @@ class ListmonkService:
         # value flows through the POST, the 409 lookup, and the PUT.
         email = email.strip().lower()
 
-        client = self._client_or_raise()
         settings = self._settings
+        if is_suppressed_test_email(email, settings.extra_suppressed_email_patterns):
+            return False
 
+        client = self._client_or_raise()
         attribs: dict[str, Any] = {
             "casdoor": casdoor,
             "registered_at": registered_at.isoformat(),
@@ -244,7 +247,7 @@ class ListmonkService:
                 )
                 if ok:
                     synced += 1
-                # Advance past opt-out users too, but never past a failure.
+                # Advance past skipped users too, but never past a failure.
                 if not failed and (max_ts is None or row.registered_at > max_ts):
                     max_ts = row.registered_at
             except Exception:

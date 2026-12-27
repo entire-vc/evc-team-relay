@@ -1,3 +1,6 @@
+{% if is_ru %}
+{% include 'account/operate_tokens.html' %}
+{% else %}
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -194,3 +197,4 @@
     </main>
 </body>
 </html>
+{% endif %}

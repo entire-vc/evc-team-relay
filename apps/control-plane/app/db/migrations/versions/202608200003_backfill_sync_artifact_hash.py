@@ -5,7 +5,7 @@ Revises: 202608200002
 Create Date: 2026-08-20 00:00:00.000000
 
 Renumbered from 202608200001 -> 202608200003 (unchanged otherwise) after
-merging main: task #ac65cfe5's reconciliation migration (202608200002) landed
+merging main: the email queue reconciliation migration (202608200002) landed
 on main first, forking from the same 202607250001 parent this one originally
 did. Rather than merge two heads, this one now chains after it — the two
 migrations touch disjoint data (email_queue vs. web_folder_items) so order

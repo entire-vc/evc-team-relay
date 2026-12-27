@@ -1,0 +1,7 @@
+Please verify your email address.
+
+Verify email address: {{ verification_url }}
+
+If you didn’t create an account, you can safely ignore this email.
+
+Team Relay by Entire VC · https://entire.vc/team-relay/

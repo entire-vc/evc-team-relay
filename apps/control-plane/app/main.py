@@ -7,12 +7,15 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import RedirectResponse
 from fastapi.staticfiles import StaticFiles
+from limits.storage import MemoryStorage
+from limits.strategies import MovingWindowRateLimiter
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from sqlalchemy.exc import DataError, IntegrityError, OperationalError, SQLAlchemyError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.api.routers import (
+    account_b2b,
     account_ui,
     admin,
     admin_ui,
@@ -21,6 +24,7 @@ from app.api.routers import (
     billing,
     billing_webhooks,
     connect_ui,
+    contact,
     dashboard,
     device_auth,
     health,
@@ -122,6 +126,7 @@ Get a token by calling `POST /auth/login` with valid credentials.
 
     # Add rate limiter state
     app.state.limiter = limiter
+    app.state.contact_limiter = MovingWindowRateLimiter(MemoryStorage())
 
     # Add middlewares (order matters - first added = outermost)
     app.add_middleware(PrometheusMiddleware)  # Metrics collection
@@ -165,8 +170,10 @@ Get a token by calling `POST /auth/login` with valid credentials.
     # User-facing Device Flow /connect and /account/tokens pages (SSR, no /v1 prefix)
     app.include_router(connect_ui.router)
     app.include_router(account_ui.router)
+    app.include_router(account_b2b.router)
 
     # Register v1 API routers
+    app.include_router(contact.router)
     app.include_router(health.router, prefix="/v1")
     app.include_router(server.router, prefix="/v1")
     app.include_router(auth.router, prefix="/v1")

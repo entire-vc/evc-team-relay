@@ -3,8 +3,15 @@
 from __future__ import annotations
 
 from datetime import datetime
+from enum import StrEnum
 
 from pydantic import BaseModel, Field
+
+
+class AccountOAuthError(StrEnum):
+    ACCOUNT_CONFLICT = "oauth_account_conflict"
+    OWNER_NOT_ALLOWED = "oauth_owner_not_allowed"
+    SIGN_IN_FAILED = "oauth_sign_in_failed"
 
 
 class OAuthProviderInfo(BaseModel):
@@ -53,6 +60,7 @@ class OAuthUserInfo(BaseModel):
     name: str | None = Field(None, description="User display name")
     picture: str | None = Field(None, description="User profile picture URL")
     groups: list[str] = Field(default_factory=list, description="User groups from IAM")
+    owner: str | None = Field(None, description="Organization from the identity provider")
     email_verified: bool = Field(
         default=False,
         description=(

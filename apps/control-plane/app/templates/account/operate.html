@@ -1,0 +1,53 @@
+{% set cp_origin = 'https://cp.teamrelay.ru' %}
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <meta name="referrer" content="no-referrer">
+  <title>{% block title %}Личный кабинет{% endblock %} · Team Relay</title>
+  <link rel="icon" href="/static/img/team-relay-account.webp">
+  <link rel="stylesheet" href="/static/css/account.css">
+  {% block head %}{% endblock %}
+</head>
+<body class="account-ru {{ 'operate' if user else 'operate-guest' }}" {% block body_attributes %}{% endblock %}>
+  <header class="operate-header">
+    <a class="brand" href="https://teamrelay.ru/">
+      <img src="/static/img/team-relay-account.webp" alt="" width="30" height="30">
+      Team Relay
+    </a>
+    <nav class="operate-top-nav" aria-label="Сайт Team Relay">
+      <a href="https://teamrelay.ru/team/">Команда</a>
+      <a href="https://teamrelay.ru/agents/">AI-агенты</a>
+      <a href="https://teamrelay.ru/self-hosted/">Свой сервер</a>
+      <a href="https://teamrelay.ru/pricing/">Тарифы</a>
+    </nav>
+    {% if user %}
+    <div class="operate-user">
+      <span class="email" title="{{ user.email }}">{{ user.email }}</span>
+      <form method="post" action="/account/logout">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button class="button button-quiet" type="submit">Выйти</button>
+      </form>
+    </div>
+    {% endif %}
+  </header>
+  <div class="operate-shell">
+    {% if user %}
+    <aside class="operate-sidebar">
+      {% include 'account/operate_nav.html' %}
+      <nav class="operate-utilities" aria-label="Поддержка и документы">
+        <a href="https://teamrelay.ru/legal/">Оферта и документы</a>
+      </nav>
+    </aside>
+    {% endif %}
+    <main class="operate-main" id="account-main">
+      <div class="operate-content">
+        {% block content %}{% endblock %}
+      </div>
+    </main>
+  </div>
+  <div id="copy-feedback" class="copy-feedback" role="status"></div>
+</body>
+</html>

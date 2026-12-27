@@ -15,12 +15,15 @@ TestMemberLimitEnforcementViaRoute (#f08f0c25).
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
 import os
+import smtplib
 import time
 import uuid
+from datetime import datetime, timezone
 from unittest.mock import AsyncMock, patch
 
 import httpx
@@ -1032,19 +1035,18 @@ class TestBillingPlanEndpoint:
     def test_get_billing_plan_storage_usage_uses_current_max_not_bytes_suffix(
         self, client: TestClient
     ):
-        """Regression for #f696490d: storage's usage entry was the only one
+        """Regression test: storage's usage entry was the only one
         of the three (shares/web_published/storage) keyed current_bytes/
         max_bytes instead of current/max. The plugin reads usage.current/
         usage.max uniformly for every row, so storage specifically always
         saw undefined and rendered "-- / Unlimited" regardless of the real
-        numbers (#1b3f600c only fixed the undefined -> "Unlimited" label,
-        not this root cause).
+        numbers.
 
         current_bytes/max_bytes stay in the response as deprecated aliases,
         mirroring current/max exactly -- installed plugin builds <=1.1.43
         read usage.current_bytes directly with no current/max fallback, so
         dropping the old names outright would blank the Storage row for
-        every already-installed user (Daedalus review on !252).
+        every already-installed user.
         """
         token = register_and_login(client, "storage-usage@example.com")
         resp = client.get("/v1/billing/plan", headers=auth_headers(token))
@@ -1230,6 +1232,132 @@ class TestBillingWebhook:
 
         count = db_session.query(models.BillingWebhookEvent).filter_by(event_id=event_id).count()
         assert count == 1
+
+    def test_b2b_webhook_retries_after_mapping_and_acknowledges_delivery(
+        self, client: TestClient, db_session, monkeypatch
+    ):
+        from app.db import models
+
+        identity = "b2b-billing-identity"
+        subscription_id = "sub_b2b"
+        event_id = "evt_b2b_activation"
+        payload = {
+            "id": event_id,
+            "source": "b2b_invoice",
+            "event": "subscription.activated",
+            "data": {"user_id": identity, "subscription_id": subscription_id},
+        }
+
+        missing, _ = self._post_webhook(client, payload, event_id)
+        processed = db_session.query(models.BillingWebhookEvent).filter_by(event_id=event_id)
+        assert (missing.status_code, processed.count()) == (503, 0), missing.text
+
+        token = register_and_login(client, "b2b-webhook@example.com")
+        user = db_session.query(User).filter_by(email="b2b-webhook@example.com").one()
+        user.casdoor_id = identity
+        db_session.commit()
+
+        monkeypatch.setenv("BILLING_STUB_MODE", "false")
+        monkeypatch.setenv("BILLING_SERVICE_TOKEN", "test-billing-service-token")
+        monkeypatch.setattr(billing_service, "_billing_client", None)
+        get_settings.cache_clear()
+        # mock: external boundary — Billing owns the subscription and entitlement values.
+        billing_read = AsyncMock(
+            return_value={
+                "plan": "Builder",
+                "subscription": {"id": subscription_id, "status": "active"},
+                "entitlements": {"max_shares": {"limit": 10}},
+            }
+        )
+        monkeypatch.setattr(BillingClient, "get_entitlements", billing_read)
+
+        expected = {"status": "ok", "event_id": event_id, "subscription_id": subscription_id}
+        applied, _ = self._post_webhook(client, payload, event_id)
+        assert (applied.status_code, applied.json()) == (200, expected | {"outcome": "applied"})
+        db_session.refresh(user)
+        assert user.billing_subscription_id == subscription_id
+        plan = client.get("/v1/billing/plan", headers=auth_headers(token))
+        assert plan.status_code == 200, plan.text
+        assert plan.json()["subscription"]["id"] == subscription_id
+        assert plan.json()["entitlements"]["max_shares"] == {"limit": 10}
+
+        duplicate, _ = self._post_webhook(client, payload, event_id)
+        assert (duplicate.status_code, duplicate.json()) == (
+            200,
+            expected | {"outcome": "duplicate"},
+        )
+        assert processed.count() == 1
+        audits = db_session.query(models.AuditLog).filter_by(
+            action=models.AuditAction.BILLING_SUBSCRIPTION_ACTIVATED
+        )
+        assert [audit.details["event_id"] for audit in audits] == [event_id]
+
+        renewal_id = "evt_b2b_renewal"
+        renewal = payload | {"id": renewal_id, "event": "subscription.renewed"}
+        billing_read.return_value = {
+            "plan": "Builder",
+            "subscription": {
+                "id": subscription_id,
+                "status": "active",
+                "current_period_end": "2030-01-01T00:00:00Z",
+            },
+            "entitlements": {"max_shares": {"limit": 20}},
+        }
+        renewed, _ = self._post_webhook(client, renewal, renewal_id)
+        assert (renewed.status_code, renewed.json()) == (
+            200,
+            expected | {"event_id": renewal_id, "outcome": "applied"},
+        )
+        plan = client.get("/v1/billing/plan", headers=auth_headers(token))
+        assert plan.status_code == 200, plan.text
+        assert plan.json()["subscription"]["current_period_end"] == "2030-01-01T00:00:00Z"
+        assert plan.json()["entitlements"]["max_shares"] == {"limit": 20}
+
+    def test_b2b_webhook_requires_bound_ids_and_confirmed_receipt(self, client, db_session):
+        from app.db import models
+
+        event_id = "evt_b2b_binding"
+        payload = {
+            "event_id": "evt_other",
+            "source": "b2b_invoice",
+            "event": "subscription.renewed",
+            "data": {"user_id": "b2b-binding-user", "subscription_id": "sub_binding"},
+        }
+        rejected, _ = self._post_webhook(client, payload, event_id)
+        assert rejected.status_code == 400
+        processed = db_session.query(models.BillingWebhookEvent).filter_by(event_id=event_id)
+        assert processed.count() == 0
+
+        legacy, _ = self._post_webhook(
+            client, {key: value for key, value in payload.items() if key != "source"}, event_id
+        )
+        assert (legacy.status_code, legacy.json()) == (200, {"status": "ok"})
+        assert processed.one().b2b_application is None
+
+        payload["event_id"] = event_id
+        missing, _ = self._post_webhook(client, payload, event_id)
+        assert missing.status_code == 503
+        assert processed.one().b2b_application is None
+
+        register_and_login(client, "b2b-binding@example.com")
+        user = db_session.query(User).filter_by(email="b2b-binding@example.com").one()
+        user.casdoor_id = payload["data"]["user_id"]
+        db_session.commit()
+        applied, _ = self._post_webhook(client, payload, event_id)
+        assert (applied.status_code, applied.json()) == (
+            200,
+            {
+                "status": "ok",
+                "event_id": event_id,
+                "subscription_id": "sub_binding",
+                "outcome": "applied",
+            },
+        )
+        payload["data"]["subscription_id"] = "sub_other"
+        conflict, _ = self._post_webhook(client, payload, event_id)
+        assert conflict.status_code == 409
+        db_session.refresh(user)
+        assert user.billing_subscription_id == "sub_binding"
 
     def test_webhook_creates_audit_log(self, client: TestClient, db_session):
         from app.db import models
@@ -1467,6 +1595,249 @@ class TestBillingWebhook:
             .count()
             == 0
         )
+
+    @pytest.fixture
+    def renewal_notice(self, db_session, monkeypatch):
+        from app.services import email_service
+
+        monkeypatch.setenv("BILLING_SERVICE_ID", "relay-ru")
+        get_settings.cache_clear()
+        mail = email_service.EmailService(
+            get_settings().model_copy(
+                update={
+                    "email_enabled": True,
+                    "control_plane_public_url": "https://cp.teamrelay.ru",
+                }
+            )
+        )
+        monkeypatch.setattr(email_service, "_email_service", mail)
+
+        user = User(
+            email="renewal-notice-user@example.com",
+            password_hash="!",
+            casdoor_id="managed-owner",
+            billing_subscription_id="existing-sub",
+        )
+        db_session.add(user)
+        db_session.commit()
+        payload = {
+            "id": "renew:managed-sub:2026-12-28T18:00:00+00:00",
+            "event": "subscription.renewal_upcoming",
+            "timestamp": "2026-12-25T13:54:05.945854+00:00",
+            "data": {
+                "subscription_id": "managed-sub",
+                "user_id": "managed-owner",
+                "service_id": "relay-ru",
+                "product_id": "prod_relay_ru_personal",
+                "date": "2026-12-28",
+                "amount_minor": 29000,
+                "currency": "RUB",
+                "cancel": {
+                    "method": "POST",
+                    "path": "/api/v1/subscriptions/managed-sub/cancel?immediate=false",
+                },
+            },
+        }
+        yield user, payload, mail
+        get_settings.cache_clear()
+
+    @pytest.mark.parametrize(
+        ("legacy_event", "amount_minor", "amount"), [(False, 29000, "290"), (True, 29015, "290,15")]
+    )
+    def test_ru_renewal_upcoming_reaches_notification_channel(
+        self, client: TestClient, db_session, renewal_notice, legacy_event, amount_minor, amount
+    ):
+        from app.db.models import BillingWebhookEvent, EmailQueue, EmailStatus
+
+        user, payload, mail = renewal_notice
+        event_id = payload["id"]
+        payload["data"]["amount_minor"] = amount_minor
+        if legacy_event:
+            # Older CP revisions recorded a 200 without queuing an email.
+            db_session.add(BillingWebhookEvent(event_id=event_id, event_type=payload["event"]))
+            db_session.commit()
+
+        response, _ = self._post_webhook(client, payload, event_id)
+        assert response.status_code == 503
+        message = (
+            db_session.query(EmailQueue).filter_by(email_type="billing_renewal_upcoming").one()
+        )
+        assert message.to_email == user.email
+        assert message.subject == "Предстоящее автопродление Team Relay"
+        summary = (
+            "28.12.2026 по московскому времени подписка Team Relay продлится автоматически. "
+            f"Сумма списания — {amount} ₽."
+        )
+        account_url = "https://cp.teamrelay.ru/account/"
+        cancellation = "Чтобы отключить автопродление, откройте"
+        access = (
+            "и нажмите «Отключить автопродление». Доступ сохранится до конца оплаченного периода."
+        )
+        assert (
+            message.body_text == f"{summary} {cancellation} личный кабинет ({account_url}) {access}"
+        )
+        assert summary in message.body_html
+        assert (
+            f'{cancellation} <a href="{account_url}">личный кабинет</a> ({account_url}) {access}'
+            in message.body_html
+        )
+        db_session.refresh(user)
+        assert user.billing_subscription_id == "existing-sub"
+
+        pending, _ = self._post_webhook(client, payload, event_id)
+        assert pending.status_code == 503
+        assert mail.claim_pending_emails(db_session) == [message]
+        assert message.status == EmailStatus.SENDING
+        sending, _ = self._post_webhook(client, payload, event_id)
+        assert sending.status_code == 503
+
+        mail.smtp_host = "smtp.example.test"
+        with patch("smtplib.SMTP") as smtp:
+            assert asyncio.run(mail.process_queued_email(db_session, message))
+            smtp.return_value.send_message.assert_called_once()
+            assert smtp.return_value.send_message.call_args.args[0]["To"] == user.email
+        assert message.status == EmailStatus.SENT
+        sent_at = message.sent_at
+        assert sent_at is not None
+
+        first_ack, _ = self._post_webhook(client, payload, event_id)
+        assert first_ack.status_code == 200
+        assert first_ack.json() == {"status": "ok"}
+        assert db_session.query(EmailQueue).filter_by(email_type=message.email_type).count() == 1
+        event = db_session.query(BillingWebhookEvent).filter_by(event_id=event_id).one()
+        assert event.renewal_notice_email_id == message.id
+        assert event.renewal_notice_sent_at == sent_at
+
+        # A later replay remains acknowledged after normal email retention.
+        db_session.delete(message)
+        db_session.commit()
+        replay, _ = self._post_webhook(client, payload, event_id)
+        assert replay.status_code == 200
+        assert replay.json() == {"status": "ok", "duplicate": True}
+        assert db_session.query(EmailQueue).filter_by(email_type=message.email_type).count() == 0
+
+    def test_ru_renewal_upcoming_stays_unacknowledged_after_smtp_rejection(
+        self, client: TestClient, db_session, renewal_notice
+    ):
+        from app.db.models import BillingWebhookEvent, EmailQueue, EmailStatus
+        from app.services.email_service import MAX_EMAIL_RETRIES
+
+        _user, payload, mail = renewal_notice
+        event_id = payload["id"]
+        initial, _ = self._post_webhook(client, payload, event_id)
+        messages = db_session.query(EmailQueue).filter_by(email_type="billing_renewal_upcoming")
+        message = messages.one()
+        mail.smtp_host = "smtp.example.test"
+        with patch("smtplib.SMTP") as smtp:
+            smtp.return_value.send_message.side_effect = smtplib.SMTPDataError(554, b"rejected")
+            for _ in range(MAX_EMAIL_RETRIES):
+                message.next_retry_at = datetime.now(timezone.utc)
+                db_session.commit()
+                assert mail.claim_pending_emails(db_session) == [message]
+                assert not asyncio.run(mail.process_queued_email(db_session, message))
+            assert smtp.return_value.send_message.call_count == MAX_EMAIL_RETRIES
+        assert message.status == EmailStatus.FAILED
+        assert message.sent_at is None
+
+        replay, _ = self._post_webhook(client, payload, event_id)
+        assert (initial.status_code, replay.status_code) == (503, 503)
+        assert messages.one() is message
+        event = db_session.query(BillingWebhookEvent).filter_by(event_id=event_id).one()
+        assert event.renewal_notice_sent_at is None
+
+    def test_ru_renewal_upcoming_does_not_acknowledge_legacy_queue_marker(
+        self, client: TestClient, db_session, renewal_notice
+    ):
+        from app.db.models import BillingWebhookEvent, EmailQueue
+
+        _user, payload, _mail = renewal_notice
+        event_id = payload["id"]
+        db_session.add(
+            BillingWebhookEvent(
+                event_id=event_id, event_type=payload["event"], renewal_notice_queued=True
+            )
+        )
+        db_session.commit()
+
+        replay, _ = self._post_webhook(client, payload, event_id)
+        assert replay.status_code == 503
+        assert (
+            db_session.query(EmailQueue).filter_by(email_type="billing_renewal_upcoming").count()
+            == 0
+        )
+
+    @pytest.mark.parametrize(
+        "failure", ["unknown_user", "missing_email", "disabled", "queue_error"]
+    )
+    def test_ru_renewal_upcoming_can_retry_after_failure(
+        self, client: TestClient, db_session, monkeypatch, renewal_notice, failure
+    ):
+        from sqlalchemy.exc import OperationalError
+
+        from app.db.models import BillingWebhookEvent, EmailQueue
+
+        user, payload, mail = renewal_notice
+        event_id = payload["id"]
+        original_email = user.email
+        queue_email = mail.queue_email
+
+        def fail_queue(db, *args, **kwargs):
+            queue_email(db, *args, **kwargs)
+            db.flush()
+            raise OperationalError("insert email", {}, RuntimeError("test failure"))
+
+        with monkeypatch.context() as failed:
+            if failure == "unknown_user":
+                payload["data"]["user_id"] = "missing-owner"
+            elif failure == "missing_email":
+                user.email = ""
+                db_session.commit()
+            elif failure == "disabled":
+                failed.setattr(mail, "email_enabled", False)
+            else:
+                failed.setattr(mail, "queue_email", fail_queue)
+
+            response, _ = self._post_webhook(client, payload, event_id)
+            assert response.status_code == 503
+            messages = db_session.query(EmailQueue).filter_by(email_type="billing_renewal_upcoming")
+            assert messages.count() == 0
+            assert db_session.query(BillingWebhookEvent).filter_by(event_id=event_id).count() == 0
+
+        payload["data"]["user_id"] = user.casdoor_id
+        user.email = original_email
+        db_session.commit()
+        response, _ = self._post_webhook(client, payload, event_id)
+        assert response.status_code == 503
+        message = (
+            db_session.query(EmailQueue).filter_by(email_type="billing_renewal_upcoming").one()
+        )
+        assert message.to_email == original_email
+
+    @pytest.mark.parametrize(
+        ("storefront", "field", "value"),
+        [
+            ("relay", "service_id", "relay-ru"),
+            ("relay-ru", "service_id", "relay"),
+            ("relay-ru", "currency", "USD"),
+            ("relay-ru", "amount_minor", True),
+            ("relay-ru", "date", "2026-02-31"),
+        ],
+    )
+    def test_renewal_notice_rejects_mismatched_storefront_and_invalid_data(
+        self, client: TestClient, db_session, monkeypatch, renewal_notice, storefront, field, value
+    ):
+        from app.db.models import BillingWebhookEvent, EmailQueue
+
+        _user, payload, _mail = renewal_notice
+        monkeypatch.setenv("BILLING_SERVICE_ID", storefront)
+        get_settings.cache_clear()
+        payload["data"][field] = value
+
+        response, _ = self._post_webhook(client, payload, payload["id"])
+        assert response.status_code == 400
+        messages = db_session.query(EmailQueue).filter_by(email_type="billing_renewal_upcoming")
+        assert messages.count() == 0
+        assert db_session.query(BillingWebhookEvent).filter_by(event_id=payload["id"]).count() == 0
 
     def test_webhook_payment_failed_queues_warning_email(self, client: TestClient, db_session):
         from app.db.models import EmailQueue, User
@@ -2175,6 +2546,7 @@ class TestCreateCheckoutSessionServiceId:
 
             class _FakeUser:
                 billing_subscription_id = None
+                email_verified = False
 
             class _FakeDb:
                 def commit(self):

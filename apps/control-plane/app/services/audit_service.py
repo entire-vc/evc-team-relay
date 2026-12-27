@@ -18,6 +18,8 @@ def log_action(
     details: dict | None = None,
     ip_address: str | None = None,
     user_agent: str | None = None,
+    *,
+    commit: bool = True,
 ) -> models.AuditLog:
     """
     Create an audit log entry.
@@ -31,6 +33,7 @@ def log_action(
         details: Additional context as JSON
         ip_address: IP address of the request
         user_agent: User agent string
+        commit: Persist immediately. False leaves the entry in the caller's transaction.
 
     Returns:
         Created AuditLog instance
@@ -45,8 +48,9 @@ def log_action(
         user_agent=user_agent,
     )
     db.add(audit_log)
-    db.commit()
-    db.refresh(audit_log)
+    if commit:
+        db.commit()
+        db.refresh(audit_log)
     return audit_log
 
 

@@ -122,10 +122,11 @@ curl -X POST https://cp.example.com/v1/admin/settings/oauth \
   }'
 ```
 
-Account linking by email:
+OIDC organization and email linking:
 
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
+| `OIDC_ALLOWED_OWNER` | No | empty | Comma-separated, case-sensitive organization names (Casdoor `owner` claim). When set, the OIDC callback requires an allowed owner before looking up or linking an account. Applies to account, admin and device OAuth sign-in, and to explicit account linking. Confirm that client and admin OAuth accounts belong to allowed organizations before enabling it. Control Plane admin password sign-in uses its existing password and 2FA checks. |
 | `OAUTH_LINK_EXISTING_BY_EMAIL` | No | `false` | When an OAuth identity has no link yet but its email matches an existing local account, link it to that account. Off by default: such a login is refused with `409` and audited as `oauth_account_link_denied` (reason `email_linking_disabled`); already linked identities and brand-new users are unaffected. When on, linking additionally requires `email_verified=true` in the validated `id_token`. Enable it only if your identity provider does not let users mark their own email as verified. |
 
 ### Rate Limiting

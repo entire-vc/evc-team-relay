@@ -453,7 +453,12 @@ def test_password_browser_session_is_revocable_and_logout_revokes(client, db_ses
     assert db_session.get(models.UserSession, session_id, populate_existing=True) is None
 
 
-def test_account_tokens_list_create_and_revoke(client, db_session):
+@pytest.mark.parametrize("service_id", ["relay", "relay-ru"])
+def test_account_tokens_list_create_and_revoke(client, db_session, monkeypatch, service_id):
+    monkeypatch.setenv("BILLING_SERVICE_ID", service_id)
+    monkeypatch.setenv("AGENT_KEY_MAX_PER_SHARE", "1")
+    get_settings.cache_clear()
+    is_ru = service_id == "relay-ru"
     user = _create_user(db_session, email="tokens@example.com")
     share = _create_share(db_session, owner=user, path="KnowledgeBase")
 
@@ -466,23 +471,33 @@ def test_account_tokens_list_create_and_revoke(client, db_session):
     page = client.get("/account/tokens")
     assert page.status_code == 200
     assert "KnowledgeBase" in page.text
+    assert ('class="account-ru operate"' in page.text) == is_ru
+    assert "/account/recover" not in page.text
+    if is_ru:
+        assert "Casdoor" not in page.text
     csrf = _extract_csrf(page.text)
 
     # Manual create
-    create_res = client.post(
-        "/account/tokens/create",
-        data={
-            "csrf_token": csrf,
-            "share_id": str(share.id),
-            "label": "Manual CLI",
-            "scope_mode": "read_write",
-        },
-    )
+    create_form = {
+        "csrf_token": csrf,
+        "share_id": str(share.id),
+        "label": "Manual CLI",
+        "scope_mode": "read_write",
+    }
+    create_res = client.post("/account/tokens/create", data=create_form)
     assert create_res.status_code == 200
     assert create_res.headers.get("cache-control") == "no-store"
+    assert ('class="secret-reveal"' in create_res.text) == is_ru
     key_match = re.search(r"tr_agent_[0-9a-f]{48}", create_res.text)
     assert key_match, "Expected raw tr_agent_ key on one-time creation response"
     raw_key = key_match.group(0)
+    assert raw_key not in client.get("/account/tokens").text
+
+    at_limit = client.post("/account/tokens/create", data=create_form)
+    assert at_limit.status_code == 409
+    assert at_limit.headers.get("cache-control") == "no-store"
+    assert ('class="account-ru operate"' in at_limit.text) == is_ru
+    assert raw_key not in at_limit.text
 
     # Key works
     assert client.get("/v1/web/agent-key", headers={"X-Agent-Key": raw_key}).status_code == 200

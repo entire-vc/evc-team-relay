@@ -1,8 +1,7 @@
 """Locale support for system emails.
 
-The locale is a per-deployment setting (``EMAIL_LOCALE``), not a per-user one:
-a deployment serves one market. English is the source of truth; a locale only
-overrides what it translates, and everything else falls back to English.
+Hosted deployments use the locale of their public domain. Custom deployments
+use ``EMAIL_LOCALE``, with English as the fallback.
 
 Bodies live in ``templates/emails/<locale>/`` (searched before the shared
 directory); subjects, date formats and the small vocabulary that templates
@@ -13,11 +12,22 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime
+from urllib.parse import urlsplit
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_LOCALE = "en"
 SUPPORTED_LOCALES = ("en", "ru")
+HOSTED_LOCALES = {"entire.vc": "en", "teamrelay.ru": "ru"}
+HOSTED_CONTROL_PLANES = {"en": "https://cp.tr.entire.vc", "ru": "https://cp.teamrelay.ru"}
+HOSTED_SENDERS = {
+    "en": ("Team Relay <noreply@entire.vc>", "support@entire.vc"),
+    "ru": ("Team Relay <noreply@teamrelay.ru>", "to@teamrelay.ru"),
+}
+HOSTED_LOGOS = {
+    "en": "https://cp.tr.entire.vc/static/img/logo-tr-en-v.png",
+    "ru": "https://teamrelay.ru/apple-touch-icon.png",
+}
 
 # Subjects, keyed by message. English is the fallback for a missing key.
 SUBJECTS: dict[str, dict[str, str]] = {
@@ -28,6 +38,8 @@ SUBJECTS: dict[str, dict[str, str]] = {
         "share_deleted": "Share '{share_path}' has been deleted",
         "password_reset": "Password Reset Request",
         "email_verification": "Verify Your Email Address",
+        "lifecycle_no_share_24h": "Ready to share your first Obsidian folder?",
+        "lifecycle_inactive_after_share": "2 quick ways to unlock Team Relay",
         "security_new_session": "New login to your account",
         "security_password_changed": "Your password was changed",
         "billing_cancellation_deletion_scheduled": (
@@ -43,6 +55,8 @@ SUBJECTS: dict[str, dict[str, str]] = {
         "share_deleted": "Шара «{share_path}» удалена",
         "password_reset": "Сброс пароля",
         "email_verification": "Подтвердите адрес электронной почты",
+        "lifecycle_no_share_24h": "Готовы расшарить первую папку в Obsidian?",
+        "lifecycle_inactive_after_share": "Два сценария Team Relay",
         "security_new_session": "Новый вход в вашу учётную запись",
         "security_password_changed": "Ваш пароль изменён",
         "billing_cancellation_deletion_scheduled": (
@@ -50,6 +64,7 @@ SUBJECTS: dict[str, dict[str, str]] = {
         ),
         "billing_cancellation_deletion_executed": "Ваши данные удалены",
         "billing_payment_failed": "Платёж не прошёл — обновите способ оплаты",
+        "billing_renewal_upcoming": "Предстоящее автопродление Team Relay",
     },
 }
 
@@ -69,6 +84,15 @@ _DATE_FORMATS: dict[str, tuple[str, str, str]] = {
     "en": ("%Y-%m-%d", "%Y-%m-%d %H:%M UTC", "%Y-%m-%d %H:%M:%S UTC"),
     "ru": ("%d.%m.%Y", "%d.%m.%Y %H:%M UTC", "%d.%m.%Y %H:%M:%S UTC"),
 }
+
+
+def hosted_locale(*public_urls: str) -> str | None:
+    for url in public_urls:
+        host = (urlsplit(url).hostname or "").lower().rstrip(".")
+        for domain, locale in HOSTED_LOCALES.items():
+            if host == domain or host.endswith(f".{domain}"):
+                return locale
+    return None
 
 
 def normalize_locale(value: str | None) -> str:

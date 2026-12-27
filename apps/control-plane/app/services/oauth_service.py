@@ -9,6 +9,7 @@ import logging
 import secrets
 import uuid
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 import jwt
@@ -21,7 +22,7 @@ from starlette.concurrency import run_in_threadpool
 from app.core.config import get_settings
 from app.db import models
 from app.schemas import oauth as oauth_schema
-from app.services import argus_service
+from app.services import argus_service, audit_service
 
 logger = logging.getLogger(__name__)
 
@@ -182,6 +183,23 @@ def get_client_secret(provider: models.OAuthProvider) -> str:
     # Otherwise use value from database
     # For now, assume client_secret_encrypted is plain text (TODO: implement encryption)
     return provider.client_secret_encrypted
+
+
+def is_provider_configured(provider: models.OAuthProvider) -> bool:
+    """Check that the browser can start OAuth using the saved provider settings."""
+    try:
+        issuer = urlsplit(provider.issuer_url)
+    except ValueError:
+        return False
+    secret = get_client_secret(provider)
+    return bool(
+        issuer.scheme in ("https", "http")
+        and issuer.hostname
+        and not (issuer.username or issuer.password or issuer.query or issuer.fragment)
+        and provider.client_id
+        and secret
+        and secret != "ENV"
+    )
 
 
 def generate_authorize_url(
@@ -357,6 +375,9 @@ async def get_user_info(
         response.raise_for_status()
         userinfo = response.json()
 
+    sub = userinfo.get("sub") or userinfo.get("id", "")
+    email = userinfo.get("email", "")
+
     # Parse groups - check various common claims
     groups: list[str] = []
     for groups_claim in ["groups", "roles", "group", "memberOf"]:
@@ -375,11 +396,26 @@ async def get_user_info(
     # validate it — no id_token in the response, network error, bad
     # signature, wrong issuer/audience, expired — fails closed to False.
     email_verified = False
+    owner = userinfo.get("owner") if sub else None
     id_token = token_response.get("id_token")
     if id_token:
+        # Use UserInfo as a fallback only for the same subject when a token was issued.
+        owner = None
         try:
             id_token_claims = await validate_id_token(provider, id_token)
-            email_verified = bool(id_token_claims.get("email_verified", False))
+            token_email = id_token_claims.get("email")
+            same_subject = bool(sub) and id_token_claims.get("sub") == sub
+            if same_subject:
+                owner = id_token_claims.get("owner", userinfo.get("owner"))
+            # Apply the signed claim only to the same identity and email address.
+            email_verified = (
+                id_token_claims.get("email_verified") is True
+                and same_subject
+                and isinstance(token_email, str)
+                and isinstance(email, str)
+                and bool(email)
+                and token_email.lower() == email.lower()
+            )
         except Exception:
             # False positive: rule matches on "id_token"/"provider" in the static
             # message text, but no secret value is logged — only the provider's
@@ -402,13 +438,34 @@ async def get_user_info(
 
     # Map to our schema
     return oauth_schema.OAuthUserInfo(
-        sub=userinfo.get("sub") or userinfo.get("id", ""),
-        email=userinfo.get("email", ""),
+        sub=sub,
+        email=email,
         name=userinfo.get("name"),
         picture=userinfo.get("picture"),
         groups=groups,
+        owner=owner if isinstance(owner, str) and owner else None,
         email_verified=email_verified,
     )
+
+
+class OAuthOwnerNotAllowed(Exception):
+    """The identity provider account is outside the configured organizations."""
+
+
+def enforce_allowed_owner(
+    db: Session, provider: models.OAuthProvider, userinfo: oauth_schema.OAuthUserInfo
+) -> None:
+    configured = get_settings().oidc_allowed_owner or ""
+    allowed_owners = {owner.strip() for owner in configured.split(",") if owner.strip()}
+    if not allowed_owners or userinfo.owner in allowed_owners:
+        return
+
+    audit_service.log_action(
+        db,
+        action=models.AuditAction.OAUTH_ACCOUNT_LINK_DENIED,
+        details={"provider": provider.name, "reason": "owner_not_allowed", "owner": userinfo.owner},
+    )
+    raise OAuthOwnerNotAllowed
 
 
 def should_be_admin(user_groups: list[str]) -> bool:
@@ -480,6 +537,15 @@ def sync_user_info(
     updated = False
     changes: dict[str, Any] = {}
 
+    if (
+        userinfo.email_verified is True
+        and not user.email_verified
+        and user.email.lower() == userinfo.email.lower()
+    ):
+        user.email_verified = True
+        updated = True
+        changes["email_verified"] = {"old": False, "new": True, "reason": "oidc_id_token"}
+
     # Update admin status based on groups (only elevate, never revoke)
     if settings.oauth_admin_groups:
         should_have_admin = should_be_admin(userinfo.groups)
@@ -536,6 +602,8 @@ def create_user_from_oauth(
     provider_user_id: str,
     picture_url: str | None = None,
     groups: list[str] | None = None,
+    *,
+    email_verified: bool = False,
 ) -> models.User:
     """Create new user from OAuth profile (auto-registration).
 
@@ -547,6 +615,7 @@ def create_user_from_oauth(
         provider_user_id: User ID from OAuth provider
         picture_url: User profile picture URL
         groups: User groups from IAM (for admin role mapping)
+        email_verified: Email verification derived from the validated OIDC ID token.
 
     Returns:
         Created user
@@ -563,6 +632,7 @@ def create_user_from_oauth(
     user = models.User(
         id=uuid.uuid4(),
         email=email,
+        email_verified=email_verified,
         password_hash="",  # No password for OAuth-only accounts
         is_admin=is_admin,
         is_active=True,

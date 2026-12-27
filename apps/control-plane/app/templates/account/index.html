@@ -12,13 +12,20 @@
   'max_shares': 'Общие папки', 'max_members_per_share': 'Участники на папку',
   'max_web_published': 'Публикации', 'max_storage_bytes': 'Хранилище',
   'checkout': 'Перейти к оплате', 'history': 'История подписки', 'history_empty': 'Событий подписки пока нет.',
-  'period_end': 'Период до', 'cancelled': 'Отменена', 'expired_status': 'Истекла',
+  'period_end': 'Период до', 'paid_until': 'Оплачено до', 'cancelled': 'Отменена', 'expired_status': 'Истекла',
   'returned': 'Возврат из оплаты. Актуальный тариф и статус запрашиваются у сервера.',
   'billing_subscription_created': 'Подписка создана', 'billing_subscription_updated': 'Подписка обновлена',
-  'billing_subscription_cancelled': 'Подписка отменена', 'billing_subscription_activated': 'Подписка активирована',
-  'billing_payment_failed': 'Ошибка оплаты'
+  'billing_subscription_cancelled': 'Отмена подписки', 'billing_subscription_activated': 'Подписка активирована',
+  'billing_payment_failed': 'Ошибка оплаты',
+  'auto_renew_consent': 'Включить автопродление при оплате картой',
+  'auto_renew_on': 'Автопродление включено', 'auto_renew_off': 'Автопродление выключено',
+  'auto_renew_unknown': 'Статус автопродления недоступен',
+  'cancel_subscription': 'Отключить автопродление', 'cancel_scheduled': 'Автопродление выключено.',
+  'subscription_exists': 'У вас уже есть активная подписка.',
+  'receipt_email_required': 'Укажите email для чека.',
+  'receipt_email_invalid': 'Проверьте адрес электронной почты.'
 } if is_ru else {
-  'account': 'Your account', 'signin': 'Sign in', 'signout': 'Sign out',
+  'account': 'Your account', 'signin': 'Sign in with Entire', 'signout': 'Sign out',
   'intro': 'Plan and usage', 'overview': 'Overview', 'tokens': 'Access keys',
   'current': 'Current plan', 'usage': 'Usage', 'plans': 'Available plans',
   'loading': 'Loading your account…', 'retry': 'Refresh', 'unavailable': 'Could not load data. Please try again.',
@@ -35,8 +42,16 @@
   'returned': 'Returned from payment. Fetching your current plan and status from the server.',
   'billing_subscription_created': 'Subscription created', 'billing_subscription_updated': 'Subscription updated',
   'billing_subscription_cancelled': 'Subscription canceled', 'billing_subscription_activated': 'Subscription activated',
-  'billing_payment_failed': 'Payment failed'
+  'billing_payment_failed': 'Payment failed',
+  'cancel_subscription': 'Cancel subscription', 'cancels_at_period_end': 'Cancels at period end',
+  'cancel_scheduled': 'Subscription will be canceled at the end of the billing period.',
+  'subscription_exists': 'You already have an active subscription.',
+  'receipt_email_required': 'Enter an email address for your receipt.',
+  'receipt_email_invalid': 'Enter a valid email address for your receipt.'
 } %}
+{% if is_ru %}
+{% include 'account/operate_index.html' %}
+{% else %}
 <!doctype html>
 <html lang="{{ 'ru' if is_ru else 'en' }}">
 <head>
@@ -45,7 +60,7 @@
   <meta name="robots" content="noindex, nofollow">
   <title>{{ t.account }} · Team Relay</title>
   <link rel="icon" href="{{ branding.favicon_url }}">
-  <link rel="stylesheet" href="/static/css/account.css">
+  <link rel="stylesheet" href="/static/css/account-entire.css">
   <!-- Static translations; Jinja's tojson escapes HTML-sensitive characters, including script terminators. -->
   <!-- nosemgrep: generic.html-templates.security.var-in-script-tag.var-in-script-tag -->
   <script id="account-strings" type="application/json">{{ t | tojson }}</script>
@@ -70,13 +85,17 @@
       <p class="subtle">Team Relay</p>
       <h1>{{ t.account }}</h1>
       <p>{{ t.login_hint }}</p>
+      {% include 'account/oauth_error.html' %}
       {% for provider in oauth_providers %}
       <!-- Same as /connect: build_connect_oauth_url uses the configured base URL and percent-encoded provider/query parameters. -->
       <!-- nosemgrep: generic.html-templates.security.var-in-href.var-in-href -->
       <a class="button" href="{{ provider.authorize_url }}">{{ t.signin }}</a>
-      {% else %}<p role="status">{{ t.no_provider }}</p>{% endfor %}
+      {% else %}{% if not password_login_url %}<p role="status">{{ t.no_provider }}</p>{% endif %}{% endfor %}
+      {% if password_login_url %}
+      <!-- nosemgrep: generic.html-templates.security.var-in-href.var-in-href -->
+      <p><a href="{{ password_login_url }}">Sign in with a password</a></p>
+      {% endif %}
     </section>
-    <p><a href="/account/recover">{{ 'Восстановить вход' if is_ru else 'Restore sign-in' }}</a></p>
     {% else %}
     <nav aria-label="{{ t.account }}"><a href="/account/" aria-current="page">{{ t.overview }}</a><a href="/account/tokens">{{ t.tokens }}</a></nav>
     <div class="page-title"><div><h1>{{ t.intro }}</h1><p class="subtle email">{{ user.email }}</p></div><button id="refresh" class="secondary" type="button">{{ t.retry }}</button></div>
@@ -84,13 +103,19 @@
     {% if returned %}<p class="subtle">{{ t.returned }}</p>{% endif %}
     <section class="panel summary" aria-labelledby="current-heading">
       <div><h2 id="current-heading">{{ t.current }}</h2><p id="current-plan" class="plan-name">—</p></div>
-      <div><h3>{{ t.status }}</h3><p id="subscription-status">—</p><p id="period-end"></p></div>
+      <div><h3>{{ t.status }}</h3><p id="subscription-status">—</p><p id="period-end"></p><p id="cancel-status" hidden></p><button id="cancel-subscription" class="secondary cancel-button" type="button" hidden>{{ t.cancel_subscription }}</button></div>
     </section>
     <section aria-labelledby="usage-heading"><h2 id="usage-heading">{{ t.usage }}</h2><div id="usage" class="usage-grid" aria-live="polite"></div></section>
-    <section aria-labelledby="plans-heading"><div class="section-title"><h2 id="plans-heading">{{ t.plans }}</h2><label>{{ t.period }} <select id="period"><option value="month">{{ t.month }}</option><option value="year">{{ t.year }}</option></select></label></div><div id="plans" class="plans-grid" aria-live="polite"></div></section>
+    <section aria-labelledby="plans-heading"><div class="section-title"><h2 id="plans-heading">{{ t.plans }}</h2><label>{{ t.period }} <select id="period"><option value="month">{{ t.month }}</option><option value="year">{{ t.year }}</option></select></label></div><div id="plans" class="plans-grid" aria-live="polite"></div>{% if not is_ru and checkout_enabled %}<p class="subtle checkout-disclaimer">One-time payment per selected billing period (month or year) — no auto-renewal. Processed via Stripe (5EVO Ltd). By continuing, you agree to the <a href="https://entire.vc/legal/terms/" target="_blank" rel="noopener noreferrer">Terms of Service</a> and <a href="https://entire.vc/legal/privacy/" target="_blank" rel="noopener noreferrer">Privacy Policy</a>.</p>{% endif %}</section>
     <section aria-labelledby="history-heading"><h2 id="history-heading">{{ t.history }}</h2><ul id="history" class="panel history" aria-live="polite"></ul></section>
-    <p><a href="/account/recover">{{ 'Добавить вход через Casdoor' if is_ru else 'Add Casdoor sign-in' }}</a></p>
+    {% endif %}
+    {% if not is_ru %}
+    <footer class="account-footer">
+      <a href="https://entire.vc/legal/terms/" target="_blank" rel="noopener noreferrer">Terms of Service</a>
+      <a href="https://entire.vc/legal/privacy/" target="_blank" rel="noopener noreferrer">Privacy Policy</a>
+    </footer>
     {% endif %}
   </main>
 </body>
 </html>
+{% endif %}

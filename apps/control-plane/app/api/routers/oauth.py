@@ -2,9 +2,16 @@
 
 from __future__ import annotations
 
+import logging
+from urllib.parse import quote, unquote
+
+import httpx
+from authlib.integrations.base_client import OAuthError
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from fastapi.responses import RedirectResponse
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, RedirectResponse
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -15,9 +22,38 @@ from app.db.session import get_db
 from app.schemas import oauth as oauth_schema
 from app.services import audit_service, oauth_link_service, oauth_service, session_service
 from app.services.notification_service import get_notification_service
-from app.utils.url import get_base_url
+from app.utils.url import (
+    ACCOUNT_OAUTH_HEADERS,
+    build_connect_oauth_return_url,
+    get_base_url,
+    sanitize_account_return_path,
+)
 
 router = APIRouter(prefix="/auth/oauth", tags=["oauth"])
+logger = logging.getLogger(__name__)
+
+
+def _account_oauth_error(
+    error: oauth_schema.AccountOAuthError, next_path: str = "/account/"
+) -> RedirectResponse:
+    destination = f"/account/?error={error}"
+    if next_path != "/account/":
+        destination += f"&next={quote(next_path, safe='')}"
+    return RedirectResponse(
+        destination,
+        status_code=status.HTTP_303_SEE_OTHER,
+        headers=ACCOUNT_OAUTH_HEADERS,
+    )
+
+
+def _account_oauth_destination(base_url: str, return_url: str | None) -> str | None:
+    prefix = build_connect_oauth_return_url(base_url, "")
+    if not return_url or not return_url.startswith(prefix):
+        return None
+    next_path = sanitize_account_return_path(unquote(return_url[len(prefix) :]))
+    if next_path and return_url == build_connect_oauth_return_url(base_url, next_path):
+        return next_path
+    return None
 
 
 @router.get("/providers", response_model=list[oauth_schema.OAuthProviderInfo])
@@ -103,13 +139,42 @@ def authorize(
     return RedirectResponse(url=authorize_url, status_code=status.HTTP_302_FOUND)
 
 
+@router.get("/{provider}/login", include_in_schema=False)
+def account_login(
+    provider: str, request: Request, next: str | None = None, db: Session = Depends(get_db)
+):
+    """Start browser OAuth with a server-selected callback and local account destination."""
+    next_path = sanitize_account_return_path(next) or "/account/"
+    try:
+        provider_obj = oauth_service.get_oauth_provider(db, provider)
+    except HTTPException as exc:
+        if exc.status_code != status.HTTP_404_NOT_FOUND:
+            raise
+        return _account_oauth_error(oauth_schema.AccountOAuthError.SIGN_IN_FAILED, next_path)
+    except SQLAlchemyError:
+        db.rollback()
+        logger.warning("Could not load OAuth provider for account sign-in")
+        return _account_oauth_error(oauth_schema.AccountOAuthError.SIGN_IN_FAILED, next_path)
+    if not oauth_service.is_provider_configured(provider_obj):
+        return _account_oauth_error(oauth_schema.AccountOAuthError.SIGN_IN_FAILED, next_path)
+
+    base_url = get_base_url(request)
+    callback_url = f"{base_url}/v1/auth/oauth/{quote(provider_obj.name, safe='')}/callback"
+    authorize_url, _ = oauth_service.generate_authorize_url(
+        provider_obj, callback_url, return_url=build_connect_oauth_return_url(base_url, next_path)
+    )
+    return RedirectResponse(
+        authorize_url, status_code=status.HTTP_302_FOUND, headers=ACCOUNT_OAUTH_HEADERS
+    )
+
+
 @router.get("/{provider}/callback")
 async def callback(
     provider: str,
-    code: str,
     state: str,
     request: Request,
     db: Session = Depends(get_db),
+    code: str | None = None,
 ):
     """OAuth callback handler - exchanges code for tokens.
 
@@ -124,26 +189,90 @@ async def callback(
         If return_url is present: Redirects to return_url with invite_token cookie
         Otherwise: Returns JSON with access token, refresh token, and user info
     """
-    settings = get_settings()
-
-    if state.startswith(oauth_link_service.STATE_PREFIX):
+    if code is not None and state.startswith(oauth_link_service.STATE_PREFIX):
         provider_obj = oauth_service.get_oauth_provider(db, provider)
         try:
             await oauth_link_service.complete(
                 db, request.cookies.get("user_session"), provider_obj, state, code
             )
+        except oauth_service.OAuthOwnerNotAllowed:
+            result = "failed"
         except HTTPException as exc:
             result = "conflict" if exc.status_code == 409 else "failed"
         else:
             result = "linked"
         return RedirectResponse(
-            f"/account/recover?result={result}",
+            f"/account/?result={result}",
             status_code=303,
-            headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
+            headers=ACCOUNT_OAUTH_HEADERS,
         )
 
-    # Decode and validate state
-    state_data = oauth_service.decode_state(state)
+    try:
+        state_data = oauth_service.decode_state(state)
+    except HTTPException:
+        if code is not None:
+            raise
+        state_data = None
+
+    account_next = (
+        _account_oauth_destination(get_base_url(request), state_data.return_url)
+        if state_data is not None
+        else None
+    )
+    if code is None:
+        if account_next:
+            # Providers may return an error with state in place of the authorization code.
+            return _account_oauth_error(oauth_schema.AccountOAuthError.SIGN_IN_FAILED, account_next)
+        raise RequestValidationError(
+            [{"type": "missing", "loc": ("query", "code"), "msg": "Field required", "input": None}]
+        )
+
+    assert state_data is not None
+    try:
+        return await _complete_sign_in(provider, code, state_data, request, db)
+    except oauth_service.OAuthOwnerNotAllowed:
+        OAUTH_LOGINS_TOTAL.labels(provider=provider, status="failure").inc()
+        error = oauth_schema.AccountOAuthError.OWNER_NOT_ALLOWED
+        if account_next:
+            return _account_oauth_error(error, account_next)
+        return JSONResponse(
+            {
+                "error": {
+                    "code": error,
+                    "message": (
+                        "You are signed in with a Casdoor admin account. "
+                        "Open the account portal in a separate browser window or profile "
+                        "without the Casdoor admin session."
+                    ),
+                    "request_id": getattr(request.state, "request_id", None),
+                },
+            },
+            status_code=status.HTTP_403_FORBIDDEN,
+            headers=ACCOUNT_OAUTH_HEADERS,
+        )
+    except HTTPException as exc:
+        if not account_next or exc.status_code >= 500:
+            raise
+        error = (
+            oauth_schema.AccountOAuthError.ACCOUNT_CONFLICT
+            if exc.status_code == status.HTTP_409_CONFLICT
+            else oauth_schema.AccountOAuthError.SIGN_IN_FAILED
+        )
+        return _account_oauth_error(error, account_next)
+    except (OAuthError, httpx.HTTPError):
+        if not account_next:
+            raise
+        return _account_oauth_error(oauth_schema.AccountOAuthError.SIGN_IN_FAILED, account_next)
+
+
+async def _complete_sign_in(
+    provider: str,
+    code: str,
+    state_data: oauth_schema.OAuthStateData,
+    request: Request,
+    db: Session,
+):
+    settings = get_settings()
 
     # Get provider config
     provider_obj = oauth_service.get_oauth_provider(db, provider)
@@ -159,6 +288,7 @@ async def callback(
     # Get user info from OAuth provider (email_verified comes from the
     # validated id_token inside token_response, never from userinfo — #f1e6f0dc)
     userinfo = await oauth_service.get_user_info(provider_obj, token_response)
+    oauth_service.enforce_allowed_owner(db, provider_obj, userinfo)
 
     # Find or create user
     user = oauth_service.find_user_by_oauth(db, provider_obj.id, userinfo.sub)
@@ -203,25 +333,11 @@ async def callback(
                     },
                 )
                 db.commit()
-                # Only the existing, locally constructed account browser flow
-                # gets a recovery page. API clients keep the explicit 409.
-                from urllib.parse import quote
-
-                account_return = (
-                    f"{get_base_url(request)}/connect/oauth/complete"
-                    f"?next={quote('/account/', safe='')}"
-                )
-                if state_data.return_url == account_return:
-                    return RedirectResponse(
-                        "/account/recover?result=required",
-                        status_code=303,
-                        headers={"Cache-Control": "no-store"},
-                    )
                 raise HTTPException(
                     status_code=status.HTTP_409_CONFLICT,
                     detail=(
-                        "An account with this email already exists. "
-                        "Please sign in using your original method."
+                        "An account with this email already exists with a different sign-in "
+                        "method. Contact support@entire.vc for help."
                     ),
                 )
 
@@ -261,6 +377,7 @@ async def callback(
                 provider_user_id=userinfo.sub,
                 picture_url=userinfo.picture,
                 groups=userinfo.groups,
+                email_verified=userinfo.email_verified,
             )
 
             # Log user creation

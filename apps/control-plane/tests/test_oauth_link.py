@@ -84,6 +84,10 @@ def flow(client, db_session, monkeypatch, signing_key):
     def transport(request):
         stub["calls"].append(request)
         if request.url.path.endswith("/access_token"):
+            if stub.get("token_error"):
+                return httpx.Response(
+                    400, json={"error": "invalid_grant", "error_description": "private detail"}
+                )
             if "on_exchange" in stub:
                 stub["on_exchange"]()
             form = parse_qs(request.content.decode())
@@ -116,6 +120,7 @@ def flow(client, db_session, monkeypatch, signing_key):
                     "groups": stub.get("groups", ["admins"]),
                     "email_verified": True,
                     "name": "New identity",
+                    **stub.get("userinfo_claims", {}),
                 },
             )
         if request.url.path.endswith("openid-configuration"):
@@ -165,8 +170,8 @@ def flow(client, db_session, monkeypatch, signing_key):
 
 
 def begin(client, stub):
-    page = client.get("/account/recover")
-    csrf = re.search(r'name="csrf_token" value="([^"]+)"', page.text).group(1)
+    assert client.get("/account/").status_code == 200
+    csrf = client.cookies.get("connect_csrf")
     response = client.post(
         "/account/link",
         data={
@@ -210,7 +215,7 @@ def test_link_preserves_account_old_identity_permissions_billing_and_login_histo
     assert state.startswith("link.") and state != attempt.state_hash
     assert stub["challenge"] not in attempt.verifier_encrypted
     assert attempt.session_hash != token and token not in attempt.verifier_encrypted
-    assert finish(client, state).headers["location"] == "/account/recover?result=linked"
+    assert finish(client, state).headers["location"] == "/account/?result=linked"
     assert client.cookies.get("user_session") == token
     for row in (user, old, share, log):
         db_session.refresh(row)
@@ -411,10 +416,7 @@ def test_no_session_no_csrf_and_no_new_callback_registration_required(client, db
         == 403
     )
     client.cookies.clear()
-    page = client.get("/account/recover")
-    assert "An active Team Relay session" in page.text
-    assert 'action="/account/link"' not in page.text
-    assert "no-store" in page.headers["cache-control"]
+    assert client.get("/account/?logged_out=1", follow_redirects=False).status_code == 200
     csrf = client.cookies.get("connect_csrf")
     response = client.post(
         "/account/link", data={"provider_name": provider.name, "csrf_token": csrf}
@@ -423,51 +425,164 @@ def test_no_session_no_csrf_and_no_new_callback_registration_required(client, db
     assert db_session.query(models.OAuthLinkAttempt).count() == 0
 
 
-@pytest.mark.parametrize("valid", [True, False])
-def test_legacy_cookie_uses_existing_bridge_only_when_valid(client, flow, valid):
+def account_oauth_state(client, destination="/account/"):
+    page = client.get(destination, follow_redirects=False)
+    assert page.status_code == 303
+    authorization = client.get(page.headers["location"], follow_redirects=False)
+    assert authorization.status_code == 302
+    return parse_qs(urlsplit(authorization.headers["location"]).query)["state"][0]
+
+
+@pytest.mark.parametrize("destination", ["/account/", "/account/billing?tab=b2b"])
+def test_account_oauth_callback_returns_to_destination(client, flow, monkeypatch, destination):
+    user, _, old, *_, stub = flow
+    client.cookies.clear()
+    monkeypatch.setenv("BILLING_SERVICE_ID", "relay-ru")
+    get_settings.cache_clear()
+    stub.update(sub=old.provider_user_id, email=user.email)
+
+    state = account_oauth_state(client, destination)
+    callback = finish(client, state)
+    assert callback.status_code == 302, callback.text
+    bridge = client.get(callback.headers["location"], follow_redirects=False)
+    assert bridge.status_code == 302
+    assert bridge.headers["location"] == destination
+    assert "user_session" in client.cookies
+    page = client.get(destination, follow_redirects=False)
+    assert page.status_code == 200
+    assert user.email in page.text
+
+
+def test_cancelled_b2b_oauth_preserves_destination_for_manual_retry(client, flow, monkeypatch):
+    client.cookies.clear()
+    monkeypatch.setenv("BILLING_SERVICE_ID", "relay-ru")
+    get_settings.cache_clear()
+    destination = "/account/billing?tab=b2b"
+    state = account_oauth_state(client, destination)
+    callback = client.get(
+        "/v1/auth/oauth/casdoor/callback",
+        params={"state": state, "error": "access_denied"},
+        follow_redirects=False,
+    )
+    assert callback.status_code == 303
+    location = urlsplit(callback.headers["location"])
+    assert location.path == "/account/"
+    assert parse_qs(location.query) == {"error": ["oauth_sign_in_failed"], "next": [destination]}
+    page = client.get(callback.headers["location"], follow_redirects=False)
+    assert page.status_code == 200
+    assert 'role="alert"' in page.text
+    assert "%252Faccount%252Fbilling%253Ftab%253Db2b" in page.text
+
+
+@pytest.mark.parametrize(
+    "link_by_email,verified,reason",
+    [("false", True, "email_linking_disabled"), ("true", False, "email_not_verified")],
+)
+@pytest.mark.parametrize(
+    "billing_service_id,lang,support,copy",
+    [
+        ("relay-ru", "ru", "to@teamrelay.ru", "Учётная запись с этим email уже существует"),
+        ("relay", "en", "support@entire.vc", "An account with this email already exists"),
+    ],
+)
+def test_email_collision_stays_denied_in_account_browser(
+    client,
+    db_session,
+    flow,
+    monkeypatch,
+    link_by_email,
+    verified,
+    reason,
+    billing_service_id,
+    lang,
+    support,
+    copy,
+):
     user, provider, old, share, log, token, stub = flow
     client.cookies.clear()
-    client.cookies.set(
-        "invite_token", token if valid else "expired-or-invalid", domain="testserver.local"
-    )
-    response = client.get("/account/recover", follow_redirects=False)
-    if valid:
-        assert response.status_code == 303
-        assert response.headers["location"] == "/connect/oauth/complete?next=%2Faccount%2F"
-        assert "user_session" not in response.cookies  # The bridge still owns its 2FA step.
-    else:
-        assert response.status_code == 200
-        assert "An active Team Relay session" in response.text
-        assert 'action="/account/link"' not in response.text
-
-
-def test_email_collision_stays_denied_and_account_browser_gets_recovery_guidance(
-    client, db_session, flow
-):
-    from app.schemas.oauth import OAuthStateData
-
-    user, provider, old, share, log, token, stub = flow
+    monkeypatch.setenv("BILLING_SERVICE_ID", billing_service_id)
+    monkeypatch.setenv("OAUTH_LINK_EXISTING_BY_EMAIL", link_by_email)
+    monkeypatch.setenv("OAUTH_STATE_SECRET", "test-account-callback-secret")
+    get_settings.cache_clear()
     # mock: external boundary — the IdP claims the SAME email as the CP user.
-    # Changing this externally supplied profile must never suffice for linking.
-    stub["claims"]["email_verified"] = True
+    stub["claims"].update(email=user.email, email_verified=verified)
     stub["email"] = user.email
-    state = oauth_service.encode_state(
-        OAuthStateData(
-            code_verifier="test-pkce",
-            redirect_uri="http://testserver/v1/auth/oauth/casdoor/callback",
-            return_url="http://testserver/connect/oauth/complete?next=%2Faccount%2F",
-        )
-    )
-    result = finish(client, state)
-    assert result.status_code == 303
-    assert result.headers["location"] == "/account/recover?result=required"
+    result = finish(client, account_oauth_state(client))
+    assert result.status_code == 303, result.text
+    assert result.headers["location"] == "/account/?error=oauth_account_conflict"
+    assert result.headers["cache-control"] == "no-store"
+    assert result.headers["referrer-policy"] == "no-referrer"
+    assert "invite_token" not in client.cookies
+    assert "user_session" not in client.cookies
+
+    page = client.get(result.headers["location"])
+    assert page.status_code == 200
+    assert page.headers["content-type"].startswith("text/html")
+    assert page.headers["cache-control"] == "no-store"
+    assert f'<html lang="{lang}">' in page.text
+    assert 'role="alert"' in page.text
+    assert copy in page.text
+    assert f'href="mailto:{support}"' in page.text
+    assert "sign in using your original method" not in page.text.lower()
     assert db_session.query(models.UserOAuthAccount).filter_by(user_id=user.id).count() == 1
     denied = db_session.scalar(
         select(models.AuditLog).where(
             models.AuditLog.action == models.AuditAction.OAUTH_ACCOUNT_LINK_DENIED
         )
     )
-    assert denied.details["reason"] == "email_linking_disabled"
+    assert denied.details["reason"] == reason
+
+
+@pytest.mark.parametrize("failure", ["cancelled", "invalid_grant", "provider_missing"])
+def test_account_oauth_expected_failures_redirect(client, db_session, flow, failure):
+    _, provider, *_, stub = flow
+    client.cookies.clear()
+    state = account_oauth_state(client)
+    if failure == "cancelled":
+        result = client.get(
+            "/v1/auth/oauth/casdoor/callback",
+            params={
+                "state": state,
+                "error": "access_denied",
+                "error_description": "private detail",
+            },
+            follow_redirects=False,
+        )
+        assert not stub["calls"]
+    else:
+        if failure == "invalid_grant":
+            stub["token_error"] = True
+        else:
+            provider.enabled = False
+            db_session.commit()
+        result = finish(client, state)
+
+    assert result.status_code == 303, result.text
+    assert result.headers["location"] == "/account/?error=oauth_sign_in_failed"
+    assert result.headers["cache-control"] == "no-store"
+    assert result.headers["referrer-policy"] == "no-referrer"
+    page = client.get(result.headers["location"])
+    assert "Could not sign in. Please try again." in page.text
+    assert "private detail" not in page.text
+
+
+def test_account_ignores_unknown_oauth_error(client):
+    result = client.get("/account/", params={"error": "<script>private detail</script>"})
+    assert result.status_code == 200
+    assert 'role="alert"' not in result.text
+    assert "private detail" not in result.text
+
+
+def test_tampered_account_state_does_not_redirect(client, flow, monkeypatch):
+    client.cookies.clear()
+    monkeypatch.setenv("OAUTH_STATE_SECRET", "test-account-callback-secret")
+    get_settings.cache_clear()
+    state = account_oauth_state(client)
+
+    response = finish(client, state + "a")
+
+    assert response.status_code == 400
+    assert "location" not in response.headers
 
 
 def ordinary_oauth_login(client, flow):
@@ -514,8 +629,7 @@ def test_real_oauth_browser_session_revocation(client, db_session, flow, revoke_
     assert security.decode_access_token(cookie)["session_id"] == str(source_id)
     if revoke_at == "start":
         revoke()
-        page = client.get("/account/recover")
-        assert 'action="/account/link"' not in page.text
+        assert client.get("/account/").status_code == 200
         csrf = client.cookies.get("connect_csrf")
         response = client.post(
             "/account/link",
@@ -541,7 +655,7 @@ def test_real_oauth_browser_session_revocation(client, db_session, flow, revoke_
 
 @pytest.mark.parametrize("use_bridge", [False, True])
 def test_untracked_legacy_credential_cannot_link_or_upgrade(client, flow, use_bridge):
-    user, _, _, _, _, _, _ = flow
+    user, provider, _, _, _, _, _ = flow
     client.cookies.clear()
     token = security.create_access_token(str(user.id))
     cookie = "invite_token" if use_bridge else "user_session"
@@ -551,9 +665,12 @@ def test_untracked_legacy_credential_cannot_link_or_upgrade(client, flow, use_br
         assert response.status_code == 302
         assert "user_session" not in client.cookies
     else:
-        page = client.get("/account/recover")
-        assert page.status_code == 200
-        assert 'action="/account/link"' not in page.text
+        assert client.get("/account/").status_code == 200
+        response = client.post(
+            "/account/link",
+            data={"csrf_token": client.cookies.get("connect_csrf"), "provider_name": provider.name},
+        )
+        assert response.status_code == 401
 
 
 @pytest.mark.parametrize("revoke", [False, True])
@@ -587,3 +704,155 @@ def test_oauth_second_factor_preserves_revocation(client, db_session, flow, revo
     else:
         claims = security.decode_access_token(client.cookies.get("user_session"))
         assert claims["session_id"] == str(source_id)
+
+
+@pytest.mark.parametrize(
+    "locale,copy",
+    [
+        (
+            "relay-ru",
+            "Вы вошли под служебной учётной записью админки Casdoor. "
+            "Откройте личный кабинет в отдельном окне или профиле браузера без админки "
+            "Casdoor и войдите клиентской учётной записью.",
+        ),
+        (
+            "relay",
+            "You are signed in with a Casdoor admin account. "
+            "Open the account portal in a separate browser window or profile "
+            "without the Casdoor admin session.",
+        ),
+    ],
+    ids=["ru", "en"],
+)
+def test_oidc_owner_denied_before_email_lookup(client, db_session, flow, monkeypatch, locale, copy):
+    user, *_, stub = flow
+    client.cookies.clear()
+    monkeypatch.setenv("BILLING_SERVICE_ID", locale)
+    monkeypatch.setenv("OIDC_ALLOWED_OWNER", "prototypes_clients")
+    monkeypatch.setenv("ACCOUNT_PASSWORD_LOGIN_ENABLED", "false")
+    get_settings.cache_clear()
+    stub["email"] = user.email
+    stub["claims"]["owner"] = "built-in"
+    stub["userinfo_claims"] = {"owner": "prototypes_clients"}
+
+    result = finish(client, account_oauth_state(client))
+
+    assert result.status_code == 303
+    assert result.headers["location"] == "/account/?error=oauth_owner_not_allowed"
+    assert result.headers["cache-control"] == "no-store"
+    assert result.headers["referrer-policy"] == "no-referrer"
+    assert "invite_token" not in client.cookies
+    assert "user_session" not in client.cookies
+    denied = db_session.scalar(
+        select(models.AuditLog).where(
+            models.AuditLog.action == models.AuditAction.OAUTH_ACCOUNT_LINK_DENIED
+        )
+    )
+    assert denied.details == {
+        "provider": "casdoor",
+        "reason": "owner_not_allowed",
+        "owner": "built-in",
+    }
+    assert denied.actor_user_id is None and denied.target_user_id is None
+    assert db_session.query(models.User).filter_by(email=user.email).count() == 1
+    assert db_session.query(models.UserOAuthAccount).count() == 1
+
+    page = client.get(result.headers["location"], follow_redirects=False)
+    assert page.status_code == 200
+    assert 'role="alert"' in page.text
+    assert copy in page.text
+
+
+def authorize_oauth_client(client, return_url=None):
+    params = {"redirect_uri": "http://testserver/v1/auth/oauth/casdoor/callback"}
+    if return_url:
+        params["return_url"] = return_url
+    result = client.get(
+        "/v1/auth/oauth/casdoor/authorize", params=params, headers={"Accept": "application/json"}
+    )
+    assert result.status_code == 200
+    return result.json()["state"]
+
+
+@pytest.mark.parametrize(
+    "allowlist,token_owner,userinfo_owner,proof,allowed",
+    [
+        ("other, prototypes_clients", "prototypes_clients", "built-in", "valid", True),
+        ("prototypes_clients", None, "prototypes_clients", "valid", True),
+        ("prototypes_clients", None, "prototypes_clients", "absent", True),
+        ("prototypes_clients", "built-in", "prototypes_clients", "valid", False),
+        ("prototypes_clients", None, None, "valid", False),
+        ("prototypes_clients", "other", None, "valid", False),
+        ("prototypes_clients", "prototypes_clients", "prototypes_clients", "mismatch", False),
+        ("prototypes_clients", "prototypes_clients", "prototypes_clients", "invalid", False),
+        ("", "built-in", None, "valid", True),
+        ("", None, None, "valid", True),
+    ],
+)
+def test_oidc_owner_for_json_callback(
+    client, db_session, flow, monkeypatch, allowlist, token_owner, userinfo_owner, proof, allowed
+):
+    *_, stub = flow
+    client.cookies.clear()
+    monkeypatch.setenv("OIDC_ALLOWED_OWNER", allowlist)
+    get_settings.cache_clear()
+    if token_owner is not None:
+        stub["claims"]["owner"] = token_owner
+    if userinfo_owner is not None:
+        stub["userinfo_claims"] = {"owner": userinfo_owner}
+    if proof == "absent":
+        stub["id_token"] = False
+    elif proof == "mismatch":
+        stub["claims"]["sub"] = "different-subject"
+    elif proof == "invalid":
+        stub["claims"]["aud"] = "different-client"
+
+    user_count = db_session.query(models.User).count()
+    result = finish(client, authorize_oauth_client(client))
+
+    if allowed:
+        assert result.status_code == 200, result.text
+        assert result.json()["user_email"] == "new-untrusted@example.test"
+    else:
+        assert result.status_code == 403, result.text
+        assert result.json()["error"]["code"] == "oauth_owner_not_allowed"
+        assert result.json()["error"]["message"]
+    assert db_session.query(models.User).count() == user_count + int(allowed)
+    assert db_session.query(models.UserOAuthAccount).count() == (2 if allowed else 1)
+
+
+@pytest.mark.parametrize(
+    "return_url",
+    [
+        "http://testserver/connect/oauth/complete?next=%2Fconnect%3Fcode%3DABCD-EFGH",
+        "http://testserver/admin-ui/login/oauth/complete",
+    ],
+    ids=["device", "admin"],
+)
+def test_oidc_owner_denied_for_device_and_admin_oauth(client, flow, monkeypatch, return_url):
+    user, _, old, *_, stub = flow
+    client.cookies.clear()
+    monkeypatch.setenv("OIDC_ALLOWED_OWNER", "prototypes_clients")
+    get_settings.cache_clear()
+    stub.update(sub=old.provider_user_id, email=user.email)
+    stub["claims"]["owner"] = "built-in"
+
+    result = finish(client, authorize_oauth_client(client, return_url))
+
+    assert result.status_code == 403
+    assert result.json()["error"]["code"] == "oauth_owner_not_allowed"
+    assert "invite_token" not in client.cookies
+    assert "user_session" not in client.cookies
+
+
+def test_oidc_owner_denied_before_explicit_link(client, db_session, flow, monkeypatch):
+    *_, stub = flow
+    monkeypatch.setenv("OIDC_ALLOWED_OWNER", "prototypes_clients")
+    get_settings.cache_clear()
+    stub["claims"]["owner"] = "built-in"
+
+    result = finish(client, begin(client, stub))
+
+    assert result.status_code == 303
+    assert result.headers["location"] == "/account/?result=failed"
+    assert db_session.query(models.UserOAuthAccount).count() == 1

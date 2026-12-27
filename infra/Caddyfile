@@ -81,6 +81,13 @@ cp.{$DOMAIN_BASE} {
     respond 404
   }
 
+  # Intake is reachable only through the gated teamrelay.ru site route.
+  @contact_internal path /v1/contact /v1/contact/
+  log_skip @contact_internal
+  handle @contact_internal {
+    respond 404
+  }
+
   # Cheap guard against oversized bodies. Was 10MB, deliberately far looser
   # than the only two routes that needed it at the time (branding logo/
   # favicon at 1MB app-side; the largest real body over 30 days was
@@ -208,6 +215,56 @@ cp.{$DOMAIN_BASE} {
   reverse_proxy web-publish:3000
 }
 
+# Keep the existing route before the approved cutover. The route modes
+# are separate handlers, so the local proxy cannot fall back to this one.
+(teamrelay_contact_legacy) {
+  handle @teamrelay_forms {
+    reverse_proxy https://entire.vc {
+      header_up Host entire.vc
+      header_up X-Forwarded-For {remote_host}
+    }
+  }
+}
+
+(teamrelay_contact_unavailable) {
+  header Content-Type application/json
+  header Cache-Control no-store
+  respond `{"ok":false,"error":"contact_unavailable"}` 503
+}
+
+(teamrelay_contact_local) {
+  handle @teamrelay_forms {
+    vars teamrelay_contact_mode local
+    rewrite * /v1/contact
+    reverse_proxy control-plane:8000 {
+      header_up X-Forwarded-For {remote_host}
+      header_up -X-Real-IP
+      transport http {
+        dial_timeout 2s
+        response_header_timeout 7s
+      }
+      @intake_unavailable status 5xx
+      handle_response @intake_unavailable {
+        import teamrelay_contact_unavailable
+      }
+    }
+  }
+
+  # Transport failures (connection refused, DNS, timeout) bypass handle_response.
+  handle_errors {
+    @local_contact_error vars teamrelay_contact_mode local
+    handle @local_contact_error {
+      import teamrelay_contact_unavailable
+    }
+  }
+}
+
+(teamrelay_contact_disabled) {
+  handle @teamrelay_forms {
+    import teamrelay_contact_unavailable
+  }
+}
+
 # Static marketing/product site on the bare domain (optional, for
 # multi-tenant installs where the bare domain isn't already claimed by
 # relay above). Set SITE_DOMAIN in .env to enable (e.g. example.com) AND
@@ -224,12 +281,7 @@ cp.{$DOMAIN_BASE} {
     path /api/contact
   }
   log_skip @teamrelay_forms
-  handle @teamrelay_forms {
-    reverse_proxy https://entire.vc {
-      header_up Host entire.vc
-      header_up X-Forwarded-For {remote_host}
-    }
-  }
+  import teamrelay_contact_{$TEAMRELAY_CONTACT_ROUTE:legacy}
   import security_headers
   import no_framing
   import access_log_redacted

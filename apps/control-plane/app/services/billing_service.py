@@ -27,6 +27,10 @@ from app.services.billing_stub import (
 
 logger = get_logger(__name__)
 
+RECEIPT_EMAIL_REQUIRED = "receipt_email_required"
+RECEIPT_EMAIL_INVALID = "receipt_email_invalid"
+_RECEIPT_EMAIL_MAX_LENGTH = 320  # Billing's subscription request limit.
+
 # In-memory entitlements cache: {casdoor_id: (data, timestamp)}
 _entitlements_cache: dict[str, tuple[dict[str, Any], float]] = {}
 _CACHE_TTL_SECONDS = 300  # 5 minutes
@@ -643,8 +647,7 @@ async def get_billing_plan(
                 # the client's uniform `usage.current`/`usage.max` read for
                 # every row picked up `undefined` for storage specifically
                 # -- rendered as "-- / Unlimited" regardless of the real
-                # numbers (#f696490d; #1b3f600c only fixed the undefined ->
-                # "Unlimited" label, not this root cause).
+                # numbers.
                 "current": storage_bytes,
                 "max": max_storage,
                 # Deprecated aliases -- remove once installed plugin builds
@@ -652,7 +655,7 @@ async def get_billing_plan(
                 # in the field. 1.1.43 reads usage.current_bytes directly
                 # with no current/max fallback, so dropping these outright
                 # would blank the Storage row for every already-installed
-                # user (#f696490d, Daedalus review on !252).
+                # user.
                 "current_bytes": storage_bytes,
                 "max_bytes": max_storage,
                 "percentage": (
@@ -684,6 +687,29 @@ async def get_available_plans() -> list[dict[str, Any]]:
     return result.get("products", [])
 
 
+async def get_account_subscription(subscription: dict[str, Any]) -> dict[str, Any]:
+    """Enrich the signed-in RU user's entitlements snapshot with renewal details."""
+    snapshot = subscription.copy()
+    snapshot.pop("auto_renew", None)
+    subscription_id = snapshot.get("id")
+    if not isinstance(subscription_id, str) or not subscription_id:
+        return snapshot
+
+    try:
+        details = await _get_billing_client().get_subscription(subscription_id)
+    except (BillingServiceError, ValueError):
+        logger.warning("Could not read Billing subscription renewal details")
+        return snapshot
+
+    if (
+        isinstance(details, dict)
+        and details.get("id", subscription_id) == subscription_id
+        and isinstance(details.get("auto_renew"), bool)
+    ):
+        snapshot["auto_renew"] = details["auto_renew"]
+    return snapshot
+
+
 async def create_checkout_session(
     casdoor_id: str,
     payload: dict[str, Any],
@@ -691,6 +717,8 @@ async def create_checkout_session(
     user: Any,
     *,
     browser_return_url: str | None = None,
+    browser_receipt_email: str | None = None,
+    browser_card_auto_renew: bool = False,
 ) -> dict[str, Any]:
     """Create a checkout session for plan upgrade.
 
@@ -700,6 +728,8 @@ async def create_checkout_session(
         db: Database session
         user: User model instance
         browser_return_url: Trusted account return URL; omitted for plugin checkout
+        browser_receipt_email: Receipt recipient entered during RU browser checkout
+        browser_card_auto_renew: Explicit consent verified by the RU account checkout
 
     Returns:
         Dict with checkout_url and subscription_id
@@ -721,6 +751,40 @@ async def create_checkout_session(
         "metadata": payload.get("metadata", {}),
     }
 
+    if settings.billing_service_id == "relay-ru":
+        supplied_email = (browser_receipt_email or "").strip() if browser_return_url else ""
+        if len(supplied_email) > _RECEIPT_EMAIL_MAX_LENGTH:
+            raise BillingServiceError(
+                RECEIPT_EMAIL_INVALID, "Enter a valid email address for your receipt", 422
+            )
+        if supplied_email:
+            full_payload["receipt_email"] = supplied_email
+        elif user.email_verified:
+            full_payload["receipt_email"] = user.email
+        if browser_return_url and browser_card_auto_renew:
+            full_payload.update(auto_renew=True, payment_mode="card")
+
+    if (
+        settings.billing_tochka_prelive_enabled
+        and full_payload["product_id"] == "prod_relay_ru_personal"
+        and full_payload["price_id"] == "price_relay_ru_personal_month"
+    ):
+        # Both routes load this user from the verified CP session.
+        cp_sub = str(user.id)
+        if cp_sub == settings.billing_tochka_prelive_allowed_cp_sub:
+            full_payload["option_id"] = "teamrelay-tochka-prelive"
+            full_payload["cp_sub"] = cp_sub
+
+    if (
+        browser_return_url is not None
+        and settings.billing_service_id == "relay-ru"
+        and "option_id" not in full_payload
+        and not full_payload.get("receipt_email", "").strip()
+    ):
+        raise BillingServiceError(
+            RECEIPT_EMAIL_REQUIRED, "Enter an email address for your receipt", 422
+        )
+
     try:
         client = _get_billing_client()
         result = await client.create_subscription(full_payload)
@@ -731,8 +795,8 @@ async def create_checkout_session(
             db.commit()
 
         return result
-    except BillingServiceError:
-        logger.exception("Failed to create checkout session")
+    except BillingServiceError as exc:
+        logger.warning("Failed to create checkout session (status=%s)", exc.status)
         raise
 
 

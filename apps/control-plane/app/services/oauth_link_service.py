@@ -169,6 +169,8 @@ async def complete(
     except Exception:
         raise HTTPException(400, "The identity provider proof could not be verified") from None
 
+    oauth_service.enforce_allowed_owner(db, provider, userinfo)
+
     # Network time must not extend the proof or a revoked/expired source session.
     user, _ = authenticated_session(db, token, lock=True)
     if security.utcnow() >= _utc(attempt.expires_at):

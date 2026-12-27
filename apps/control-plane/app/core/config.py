@@ -17,6 +17,9 @@ class Settings(BaseSettings):
         default=5.0, gt=0, description="Maximum PostgreSQL connection-pool wait in seconds"
     )
 
+    # Team Relay RU contact intake. Enable only on the local deployment.
+    contact_intake_enabled: bool = False
+
     # Server identity (for multi-server plugin support)
     server_name: str = Field(default="Relay Server", description="Display name for this server")
     server_id: str | None = Field(
@@ -196,6 +199,9 @@ class Settings(BaseSettings):
     bootstrap_admin_password: str | None = Field(default=None)
 
     # OAuth/OIDC settings (simple single provider via env vars)
+    account_password_login_enabled: bool = Field(
+        default=False, description="Offer password sign-in on account pages"
+    )
     oauth_state_secret: str | None = Field(
         default=None,
         description=(
@@ -219,6 +225,10 @@ class Settings(BaseSettings):
     oauth_scopes: str = Field(
         default="openid profile email",
         description="OAuth scopes to request (space-separated)",
+    )
+    oidc_allowed_owner: str | None = Field(
+        default=None,
+        description="Comma-separated allowed OIDC owner claims. Empty disables the check.",
     )
     oauth_link_existing_by_email: bool = Field(
         default=False,
@@ -257,6 +267,10 @@ class Settings(BaseSettings):
     )
     email_enabled: bool = Field(
         default=False, description="Enable email sending (if False, logs to console)"
+    )
+    extra_suppressed_email_patterns: list[str] = Field(
+        default_factory=list,
+        description="Additional case-insensitive email globs to exclude from delivery and sync",
     )
     email_locale: str = Field(
         default="en",
@@ -309,6 +323,15 @@ class Settings(BaseSettings):
     billing_return_url: str = Field(default="", description="Return URL after checkout")
     billing_web_checkout_enabled: bool = Field(
         default=False, description="Enable account checkout only after instance payment approval"
+    )
+    billing_web_ru_auto_renew_enabled: bool = Field(
+        default=False, description="Offer explicit card auto-renewal in Team Relay RU checkout"
+    )
+    billing_tochka_prelive_enabled: bool = Field(
+        default=False, description="Enable the restricted Tochka prelive checkout option"
+    )
+    billing_tochka_prelive_allowed_cp_sub: str = Field(
+        default="", description="CP user UUID allowed to use the Tochka prelive option"
     )
     # Offer §13.3: delete a user's share data N days after their subscription
     # cancels/expires, unless they resubscribe first. Off by default — this

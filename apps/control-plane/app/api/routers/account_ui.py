@@ -1,8 +1,9 @@
 """Browser account view using the same identity and billing contract as the plugin."""
 
 import hashlib
+import re
 from typing import Annotated
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 
 import httpx
 from fastapi import APIRouter, Depends, Form, HTTPException, Request
@@ -15,41 +16,32 @@ from app.clients.billing_client import BillingServiceError
 from app.core.config import get_settings
 from app.db import models
 from app.db.session import get_db
-from app.schemas.user import UserRead
 from app.services import billing_service, oauth_link_service, oauth_service
-from app.utils.url import get_base_url
+from app.utils.url import ACCOUNT_B2B_URL, get_base_url, sanitize_account_return_path
 
 router = APIRouter(prefix="/account", tags=["account-ui"])
+_ATTEMPT_NONCE_RE = re.compile(r"^[A-Za-z0-9_-]{16,128}$")
+_RU_AUTO_RENEW_PRICE_IDS = (
+    "price_relay_ru_personal_month",
+    "price_relay_ru_personal_year",
+    "price_relay_ru_team_month",
+    "price_relay_ru_team_year",
+)
+_RECEIPT_EMAIL_ERRORS = {
+    billing_service.RECEIPT_EMAIL_REQUIRED: "Enter an email address for your receipt",
+    billing_service.RECEIPT_EMAIL_INVALID: "Enter a valid email address for your receipt",
+}
 
 
-@router.get("/recover", response_class=HTMLResponse)
-def account_recovery(request: Request, db: Session = Depends(get_db)):
-    try:
-        user, _ = oauth_link_service.authenticated_session(db, request.cookies.get("user_session"))
-    except HTTPException:
-        user = None
-    # Reuse the legacy browser-session bridge, including its 2FA step. Never
-    # treat an invite_token as a completed CP session or copy it into a URL.
-    if not user and request.cookies.get("invite_token"):
-        try:
-            oauth_link_service.authenticated_session(db, request.cookies["invite_token"])
-        except HTTPException:
-            pass
-        else:
-            return RedirectResponse("/connect/oauth/complete?next=%2Faccount%2F", status_code=303)
-    return connect_ui._render_html(
-        request,
-        "account/recover.html",
-        {
-            "user": user,
-            "is_ru": get_settings().billing_service_id == "relay-ru",
-            "providers": oauth_service.get_oauth_providers(db) if user else [],
-            "result": request.query_params.get("result"),
-        },
-        db=db,
-        csrf_token=connect_ui._get_or_create_csrf_token(request),
-        no_store=True,
-    )
+def _billing_error_response(
+    exc: BillingServiceError | httpx.TransportError,
+    fallback_detail: str,
+    headers: dict[str, str],
+) -> JSONResponse:
+    """Map client-side 4xx billing errors through and mask upstream failures as 502."""
+    if isinstance(exc, BillingServiceError) and 400 <= exc.status < 500:
+        return JSONResponse({"detail": exc.message}, status_code=exc.status, headers=headers)
+    return JSONResponse({"detail": fallback_detail}, status_code=502, headers=headers)
 
 
 @router.post("/link")
@@ -70,31 +62,79 @@ def account_link(
 
 
 @router.get("", include_in_schema=False)
-def account_redirect():
-    return RedirectResponse("/account/", status_code=302)
+def account_redirect(request: Request):
+    path = "/account/"
+    if request.query_params.get("tab") == "b2b" and get_settings().billing_service_id == "relay-ru":
+        path = "/account/billing"
+    query = urlencode(request.query_params.multi_items())
+    return RedirectResponse(f"{path}?{query}" if query else path, status_code=302)
 
 
 @router.get("/", response_class=HTMLResponse)
 def account_page(request: Request, db: Session = Depends(get_db)):
+    is_ru = get_settings().billing_service_id == "relay-ru"
+    if is_ru and request.query_params.get("tab") == "b2b":
+        return account_b2b_page(request, db)
+
     user = connect_ui._get_current_user_from_cookie(request, db)
+    next_path = sanitize_account_return_path(request.query_params.get("next")) or "/account/"
+    oauth_providers = []
+    if not user:
+        oauth_providers, redirect = connect_ui._account_oauth_options(request, db, next_path)
+        if redirect:
+            return redirect
     if user and request.query_params.get("checkout") == "returned":
         billing_service.invalidate_cache(billing_service.get_casdoor_id(db, user))
+    checkout_enabled = _checkout_enabled()
     return connect_ui._render_html(
         request,
         "account/index.html",
         {
             "user": user,
-            "is_ru": get_settings().billing_service_id == "relay-ru",
-            "checkout_enabled": _checkout_enabled(),
+            "is_ru": is_ru,
+            "checkout_enabled": checkout_enabled,
+            "auto_renew_price_ids": _ru_auto_renew_price_ids() if checkout_enabled else (),
             "returned": request.query_params.get("checkout") == "returned",
-            "oauth_providers": (
-                connect_ui._build_oauth_providers(request, db, "/account/") if not user else []
-            ),
+            "oauth_error": request.query_params.get("error"),
+            "oauth_providers": oauth_providers,
+            "password_login_url": _password_login_url(next_path),
         },
         db=db,
         csrf_token=connect_ui._get_or_create_csrf_token(request),
         no_store=True,
     )
+
+
+@router.get("/billing", response_class=HTMLResponse)
+def account_b2b_page(request: Request, db: Session = Depends(get_db)):
+    if get_settings().billing_service_id != "relay-ru":
+        raise HTTPException(404, "Not found")
+    user = connect_ui._get_current_user_from_cookie(request, db)
+    oauth_providers = []
+    if not user:
+        oauth_providers, redirect = connect_ui._account_oauth_options(request, db, ACCOUNT_B2B_URL)
+        if redirect:
+            return redirect
+    return connect_ui._render_html(
+        request,
+        "account/operate_b2b.html",
+        {
+            "user": user,
+            "is_ru": True,
+            "oauth_error": request.query_params.get("error"),
+            "oauth_providers": oauth_providers,
+            "password_login_url": _password_login_url(ACCOUNT_B2B_URL),
+        },
+        db=db,
+        csrf_token=connect_ui._get_or_create_csrf_token(request),
+        no_store=True,
+    )
+
+
+def _password_login_url(next_path: str) -> str | None:
+    if get_settings().account_password_login_enabled:
+        return f"/connect?next={quote(next_path, safe='')}"
+    return None
 
 
 @router.get("/data")
@@ -104,13 +144,18 @@ async def account_data(request: Request, db: Session = Depends(get_db)):
     if not user:
         return JSONResponse({"detail": "Session expired"}, status_code=401, headers=headers)
 
-    # Reuse the plugin's router functions, including billing-disabled and error policy.
-    # Keep the independent reads separate so a catalog outage does not hide usage.
     data = {
-        "profile": UserRead.model_validate(user).model_dump(mode="json"),
+        # The stored account identifier may use a domain reserved for testing.
+        "profile": {
+            "id": str(user.id),
+            "email": user.email,
+            "is_active": user.is_active,
+            "is_admin": user.is_admin,
+        },
         "errors": {},
         "history": _history(db, user),
     }
+    # Reuse the plugin's router functions and keep the billing reads independent.
     for name, read in (
         ("billing", lambda: billing.get_billing_plan(db=db, current_user=user)),
         ("catalog", billing.get_billing_plans),
@@ -119,6 +164,12 @@ async def account_data(request: Request, db: Session = Depends(get_db)):
             data[name] = await read()
         except HTTPException as exc:
             data["errors"][name] = {"status": exc.status_code}
+    settings = get_settings()
+    if settings.billing_service_id == "relay-ru" and not settings.billing_stub_mode:
+        plan = data.get("billing", {})
+        subscription = plan.get("subscription")
+        if isinstance(subscription, dict):
+            plan["subscription"] = await billing_service.get_account_subscription(subscription)
     return JSONResponse(data, headers=headers)
 
 
@@ -130,6 +181,17 @@ def _checkout_enabled() -> bool:
         and not settings.billing_stub_mode
         and bool(settings.control_plane_public_url)
     )
+
+
+def _ru_auto_renew_price_ids() -> tuple[str, ...]:
+    settings = get_settings()
+    if (
+        settings.billing_service_id == "relay-ru"
+        and settings.billing_web_ru_auto_renew_enabled
+        and not settings.billing_tochka_prelive_enabled
+    ):
+        return _RU_AUTO_RENEW_PRICE_IDS
+    return ()
 
 
 def _history(db: Session, user: models.User) -> list[dict]:
@@ -159,8 +221,12 @@ def _history(db: Session, user: models.User) -> list[dict]:
 async def account_checkout(
     request: Request,
     csrf_token: Annotated[str, Form()],
+    attempt_nonce: Annotated[str, Form()],
     product_id: Annotated[str, Form()],
     price_id: Annotated[str, Form()],
+    receipt_email: Annotated[str | None, Form()] = None,
+    auto_renew: Annotated[str | None, Form()] = None,
+    payment_mode: Annotated[str | None, Form()] = None,
     db: Session = Depends(get_db),
 ):
     headers = {"Cache-Control": "no-store"}
@@ -170,6 +236,8 @@ async def account_checkout(
     connect_ui._verify_csrf(request, csrf_token)
     if not _checkout_enabled():
         return JSONResponse({"detail": "Checkout unavailable"}, status_code=403, headers=headers)
+    if not _ATTEMPT_NONCE_RE.fullmatch(attempt_nonce):
+        return JSONResponse({"detail": "Invalid attempt nonce"}, status_code=422, headers=headers)
 
     catalog = await billing.get_billing_plans()
     price = next(
@@ -187,11 +255,18 @@ async def account_checkout(
     if not price or price.get("amount", 0) <= 0:
         return JSONResponse({"detail": "Invalid plan or price"}, status_code=422, headers=headers)
 
-    # The identity, price, return destination and retry key are server-controlled.
+    # The identity, price, return destination and attempt-scoped key are server-controlled.
     # Billing remains responsible for activation and notification deduplication.
-    key = hashlib.sha256(
-        f"account:{user.id}:{csrf_token}:{product_id}:{price_id}".encode()
-    ).hexdigest()
+    card_auto_renew = (
+        auto_renew == "true"
+        and payment_mode == "card"
+        and price.get("currency") == "RUB"
+        and price_id in _ru_auto_renew_price_ids()
+    )
+    attempt = f"account:{user.id}:{attempt_nonce}:{product_id}:{price_id}"
+    if card_auto_renew:
+        attempt += ":auto-renew"
+    key = hashlib.sha256(attempt.encode()).hexdigest()
     identity = billing_service.get_casdoor_id(db, user)
     try:
         result = await billing_service.create_checkout_session(
@@ -200,9 +275,21 @@ async def account_checkout(
             db,
             user,
             browser_return_url=f"{get_base_url(request)}/account/?checkout=returned",
+            browser_receipt_email=receipt_email,
+            browser_card_auto_renew=card_auto_renew,
         )
-    except (BillingServiceError, httpx.TransportError):
-        return JSONResponse({"detail": "Checkout unavailable"}, status_code=502, headers=headers)
+    except (BillingServiceError, httpx.TransportError) as exc:
+        if (
+            isinstance(exc, BillingServiceError)
+            and exc.status == 422
+            and exc.code in _RECEIPT_EMAIL_ERRORS
+        ):
+            return JSONResponse(
+                {"code": exc.code, "detail": _RECEIPT_EMAIL_ERRORS[exc.code]},
+                status_code=422,
+                headers=headers,
+            )
+        return _billing_error_response(exc, "Checkout unavailable", headers)
     checkout_url = result.get("checkout_url", "")
     if not isinstance(checkout_url, str):
         return JSONResponse({"detail": "Checkout unavailable"}, status_code=502, headers=headers)
@@ -221,6 +308,33 @@ async def account_checkout(
     return JSONResponse({"checkout_url": checkout_url}, headers=headers)
 
 
+@router.post("/cancel")
+async def account_cancel(
+    request: Request,
+    csrf_token: Annotated[str, Form()],
+    db: Session = Depends(get_db),
+):
+    headers = {"Cache-Control": "no-store"}
+    user = connect_ui._get_current_user_from_cookie(request, db)
+    if not user:
+        return JSONResponse({"detail": "Session expired"}, status_code=401, headers=headers)
+    connect_ui._verify_csrf(request, csrf_token)
+    settings = get_settings()
+    if not settings.billing_enabled:
+        return JSONResponse({"detail": "Billing is not enabled"}, status_code=404, headers=headers)
+
+    identity = billing_service.get_casdoor_id(db, user)
+    subscription_id = (
+        None if settings.billing_service_id == "relay-ru" else user.billing_subscription_id
+    )
+    try:
+        result = await billing_service.cancel_user_subscription(identity, subscription_id)
+    except (BillingServiceError, httpx.TransportError) as exc:
+        return _billing_error_response(exc, "Cancellation unavailable", headers)
+    billing_service.invalidate_cache(identity)
+    return JSONResponse(result, headers=headers)
+
+
 @router.post("/logout")
 def account_logout(
     request: Request,
@@ -228,6 +342,6 @@ def account_logout(
     db: Session = Depends(get_db),
 ):
     response = connect_ui.connect_logout(request=request, csrf_token=csrf_token, db=db)
-    response.headers["location"] = "/account/"
+    response.headers["location"] = "/account/?logged_out=1"
     response.headers["Cache-Control"] = "no-store"
     return response

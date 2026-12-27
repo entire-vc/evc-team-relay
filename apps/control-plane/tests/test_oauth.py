@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import uuid
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -13,8 +14,11 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
+from app.clients.billing_client import BillingClient
+from app.core.config import get_settings
 from app.db import models
-from app.services import oauth_service
+from app.services import billing_service, oauth_service
+from app.utils.url import build_connect_oauth_url
 
 
 class TestOAuthService:
@@ -527,6 +531,15 @@ class TestOAuthEndpoints:
             or str(response_data)
         )
 
+    def test_api_callback_without_code_keeps_json_validation_error(self, client: TestClient):
+        response = client.get(
+            "/v1/auth/oauth/casdoor/callback",
+            params={"state": "invalid_state"},
+            follow_redirects=False,
+        )
+        assert response.status_code == 422
+        assert response.json()["error"]["details"][0]["loc"] == ["query", "code"]
+
     def test_authorize_json_response(self, client: TestClient, db_session: Session):
         """Test OAuth authorize endpoint returns JSON when Accept header is set."""
         # Create OAuth provider
@@ -997,6 +1010,32 @@ class TestOAuthGroupMapping:
             assert changes == {}
             assert user.is_admin is True  # Still admin
 
+    @pytest.mark.parametrize(
+        "account_verified, token_verified, provider_email",
+        [(True, False, "account@example.com"), (False, True, "other@example.com")],
+        ids=["no-downgrade", "different-account-email"],
+    )
+    def test_sync_preserves_email_verification(
+        self, db_session: Session, account_verified, token_verified, provider_email
+    ):
+        from app.schemas.oauth import OAuthUserInfo
+
+        user = models.User(
+            email="account@example.com", password_hash="", email_verified=account_verified
+        )
+        db_session.add(user)
+        db_session.commit()
+        userinfo = OAuthUserInfo(
+            sub="casdoor-sub", email=provider_email, email_verified=token_verified
+        )
+
+        updated, changes = oauth_service.sync_user_info(db_session, user, userinfo)
+
+        db_session.refresh(user)
+        assert user.email_verified is account_verified
+        assert updated is False
+        assert changes == {}
+
     def test_should_be_admin_with_org_prefix(self):
         """Test admin group matching with org/group format (Casdoor style)."""
         with patch("app.services.oauth_service.get_settings") as mock_settings:
@@ -1344,22 +1383,18 @@ class TestValidateIdToken:
             await oauth_service.validate_id_token(provider, token)
 
 
+def _mock_userinfo_http(userinfo_json: dict):
+    mock_response = MagicMock()
+    mock_response.json.return_value = userinfo_json
+    mock_client = AsyncMock()
+    mock_client.get.return_value = mock_response
+    mock_client.__aenter__.return_value = mock_client
+    return patch("app.services.oauth_service.AsyncOAuth2Client", return_value=mock_client)
+
+
 class TestGetUserInfoEmailVerifiedSource:
     """get_user_info() must source email_verified from the id_token, never
     from /api/userinfo (#f1e6f0dc / #970e22f4)."""
-
-    def _mock_userinfo_http(self, userinfo_json: dict):
-        """Patch the AsyncOAuth2Client used to hit /api/userinfo."""
-        mock_response = MagicMock()
-        mock_response.raise_for_status = MagicMock()
-        mock_response.json.return_value = userinfo_json
-        mock_client_instance = AsyncMock()
-        mock_client_instance.get = AsyncMock(return_value=mock_response)
-        mock_client_instance.__aenter__ = AsyncMock(return_value=mock_client_instance)
-        mock_client_instance.__aexit__ = AsyncMock(return_value=False)
-        return patch(
-            "app.services.oauth_service.AsyncOAuth2Client", return_value=mock_client_instance
-        )
 
     @pytest.mark.asyncio
     async def test_userinfo_claims_verified_but_id_token_says_unverified(self):
@@ -1374,7 +1409,7 @@ class TestGetUserInfoEmailVerifiedSource:
         provider = _make_provider()
 
         with (
-            self._mock_userinfo_http(
+            _mock_userinfo_http(
                 {
                     "sub": "casdoor-sub-1",
                     "email": "victim@example.com",
@@ -1398,16 +1433,28 @@ class TestGetUserInfoEmailVerifiedSource:
 
         assert userinfo.email_verified is False
 
+    @pytest.mark.parametrize(
+        "overrides, expected",
+        [
+            ({}, True),
+            ({"email": "REAL@example.com"}, True),
+            ({"email": "different@example.com"}, False),
+            ({"email": None}, False),
+            ({"sub": "different-subject"}, False),
+            ({"email_verified": "false"}, False),
+        ],
+    )
     @pytest.mark.asyncio
-    async def test_valid_verified_id_token_is_trusted(self):
-        """Positive control: a genuinely verified id_token DOES produce
-        email_verified=True, proving the gate isn't just permanently closed."""
+    async def test_signed_verification_applies_to_the_same_subject_and_email(
+        self, overrides, expected
+    ):
         private_key, public_key = _make_rsa_keypair()
-        id_token = _make_id_token(private_key, email_verified=True, email="real@example.com")
+        claims = {"email_verified": True, "email": "real@example.com"} | overrides
+        id_token = _make_id_token(private_key, **claims)
         provider = _make_provider()
 
         with (
-            self._mock_userinfo_http(
+            _mock_userinfo_http(
                 {"sub": "casdoor-sub-1", "email": "real@example.com", "email_verified": True}
             ),
             patch(
@@ -1425,7 +1472,7 @@ class TestGetUserInfoEmailVerifiedSource:
                 provider, {"access_token": "fake-token", "id_token": id_token}
             )
 
-        assert userinfo.email_verified is True
+        assert userinfo.email_verified is expected
 
     @pytest.mark.asyncio
     async def test_missing_id_token_fails_closed(self):
@@ -1434,7 +1481,7 @@ class TestGetUserInfoEmailVerifiedSource:
         default to True."""
         provider = _make_provider()
 
-        with self._mock_userinfo_http(
+        with _mock_userinfo_http(
             {"sub": "casdoor-sub-1", "email": "noidtoken@example.com", "email_verified": True}
         ):
             userinfo = await oauth_service.get_user_info(
@@ -1452,7 +1499,7 @@ class TestGetUserInfoEmailVerifiedSource:
         provider = _make_provider()
 
         with (
-            self._mock_userinfo_http(
+            _mock_userinfo_http(
                 {"sub": "casdoor-sub-1", "email": "garbage@example.com", "email_verified": True}
             ),
             patch(
@@ -1466,6 +1513,120 @@ class TestGetUserInfoEmailVerifiedSource:
             )
 
         assert userinfo.email_verified is False
+
+
+@pytest.fixture
+def ru_oauth_checkout_settings(client, monkeypatch):
+    with monkeypatch.context() as settings_env:
+        settings_env.setenv("BILLING_ENABLED", "true")
+        settings_env.setenv("BILLING_STUB_MODE", "false")
+        settings_env.setenv("BILLING_SERVICE_ID", "relay-ru")
+        settings_env.setenv("BILLING_WEB_CHECKOUT_ENABLED", "true")
+        settings_env.setenv("BILLING_TOCHKA_PRELIVE_ENABLED", "false")
+        settings_env.setenv("CONTROL_PLANE_PUBLIC_URL", str(client.base_url))
+        settings_env.setenv("OAUTH_SYNC_USER_INFO", "true")
+        get_settings.cache_clear()
+        yield
+    get_settings.cache_clear()
+
+
+@pytest.mark.parametrize("repeat_login", [False, True], ids=["register", "repeat-login"])
+def test_oauth_verified_email_reaches_ru_checkout(
+    client, db_session, monkeypatch, ru_oauth_checkout_settings, repeat_login
+):
+    product_id = "prod_relay_ru_personal"
+    price_id = "price_relay_ru_personal_month"
+    checkout_url = "https://payment.example.test/session"
+    # mock: external boundary — Billing provides the catalog and checkout URL.
+    billing = AsyncMock(spec=BillingClient)
+    billing.get_products.return_value = {
+        "products": [
+            {
+                "id": product_id,
+                "status": "active",
+                "service_id": "relay-ru",
+                "prices": [{"id": price_id, "amount": 29000, "currency": "RUB"}],
+            }
+        ]
+    }
+    billing.create_subscription.return_value = {"id": "sub_fixture", "checkout_url": checkout_url}
+    monkeypatch.setattr(billing_service, "_billing_client", billing)
+
+    provider = _make_provider()
+    db_session.add(provider)
+    db_session.commit()
+    private_key, public_key = _make_rsa_keypair()
+    email = "oauth@example.com"
+    subject = "casdoor-sub-1"
+
+    def login(claim_verified: bool, profile_email: str):
+        authorize = client.get(
+            build_connect_oauth_url(str(client.base_url).rstrip("/"), provider.name, "/account/"),
+            headers={"Accept": "application/json"},
+        )
+        assert authorize.status_code == 200
+        token = _make_id_token(private_key, email_verified=claim_verified, email=email)
+        # mock: external boundary — simulate the IdP's token, UserInfo, discovery and JWKS.
+        with (
+            patch.object(
+                oauth_service,
+                "exchange_code_for_tokens",
+                new_callable=AsyncMock,
+                return_value={"access_token": "fixture-token", "id_token": token},
+            ),
+            _mock_userinfo_http({"sub": subject, "email": profile_email, "email_verified": True}),
+            patch.object(
+                oauth_service, "_discover_oidc_config", AsyncMock(return_value=_DISCOVERY)
+            ),
+            patch.object(
+                oauth_service,
+                "_get_jwks_client",
+                return_value=SimpleNamespace(
+                    get_signing_key_from_jwt=lambda _: SimpleNamespace(key=public_key)
+                ),
+            ),
+        ):
+            return client.get(
+                f"/v1/auth/oauth/{provider.name}/callback",
+                params={"code": "fixture-code", "state": authorize.json()["state"]},
+            )
+
+    first_user_id = None
+    if repeat_login:
+        assert login(False, email).status_code == 200
+        existing = oauth_service.find_user_by_oauth(db_session, provider.id, subject)
+        assert existing is not None
+        assert existing.email_verified is False
+        first_user_id = existing.id
+        client.cookies.clear()
+
+    page = login(True, email.upper() if repeat_login else email)
+    assert page.status_code == 200
+    db_session.expire_all()
+    user = oauth_service.find_user_by_oauth(db_session, provider.id, subject)
+    assert user is not None
+    if repeat_login:
+        assert user.id == first_user_id
+    assert user.email_verified is True
+    assert user.email == email
+
+    csrf = re.search(r'name="csrf_token" value="([^"]+)"', page.text)
+    assert csrf is not None
+    checkout = client.post(
+        "/account/checkout",
+        data={
+            "csrf_token": csrf.group(1),
+            "attempt_nonce": "oauth-checkout-attempt",
+            "product_id": product_id,
+            "price_id": price_id,
+        },
+    )
+    assert checkout.status_code == 200, checkout.text
+    assert checkout.json() == {"checkout_url": checkout_url}
+    (billing_payload,) = billing.create_subscription.await_args.args
+    assert billing_payload["service_id"] == "relay-ru"
+    assert billing_payload["user_id"] == subject
+    assert billing_payload["receipt_email"] == email
 
 
 @pytest.fixture
@@ -1572,7 +1733,10 @@ class TestOAuthCallbackEmailVerifiedGate(_OAuthCallbackHarness):
         )
 
         assert response.status_code == 409, response.text
-        assert "already exists" in response.json().get("detail", response.text)
+        assert response.json()["error"]["message"] == (
+            "An account with this email already exists with a different sign-in method. "
+            "Contact support@entire.vc for help."
+        )
 
         # No new OAuth account link was created for the existing user.
         linked = oauth_service.find_user_by_oauth(db_session, provider.id, "new-casdoor-sub")
@@ -1648,6 +1812,7 @@ class TestOAuthCallbackEmailVerifiedGate(_OAuthCallbackHarness):
         assert response.status_code == 200, response.text
         created = oauth_service.find_user_by_email(db_session, "brand-new@example.com")
         assert created is not None
+        assert created.email_verified is False
 
 
 class TestOAuthCallbackEmailLinkingDisabled(_OAuthCallbackHarness):

@@ -1,0 +1,129 @@
+{% extends 'account/operate.html' %}
+{% set account_section = 'overview' %}
+{% block head %}
+{% if user %}
+  <!-- Static translations; tojson escapes HTML-sensitive characters and script terminators. -->
+  <!-- nosemgrep: generic.html-templates.security.var-in-script-tag.var-in-script-tag -->
+  <script id="account-strings" type="application/json">{{ t | tojson }}</script>
+  <script src="/static/js/account.js" defer></script>
+  <script src="/static/js/account-operate.js" defer></script>
+{% endif %}
+{% endblock %}
+{% block body_attributes %}data-checkout-enabled="{{ 'true' if checkout_enabled else 'false' }}"{% if auto_renew_price_ids %} data-auto-renew-price-ids="{{ auto_renew_price_ids | join(' ') }}"{% endif %}{% endblock %}
+{% block content %}
+  {% if not user %}
+  <section class="operate-auth panel">
+    <h1>Личный кабинет</h1>
+    <p>{{ t.login_hint }}</p>
+    {% include 'account/oauth_error.html' %}
+    {% for provider in oauth_providers %}
+    <!-- Provider URL is built from the configured base and percent-encoded provider parameters. -->
+    <!-- nosemgrep: generic.html-templates.security.var-in-href.var-in-href -->
+    <a class="button button-primary" href="{{ provider.authorize_url }}">Войти через Prototypes</a>
+    {% else %}{% if not password_login_url %}<p role="status">{{ t.no_provider }}</p>{% endif %}{% endfor %}
+    {% if password_login_url %}
+    <!-- nosemgrep: generic.html-templates.security.var-in-href.var-in-href -->
+    <p><a href="{{ password_login_url }}">Войти с паролем</a></p>
+    {% endif %}
+  </section>
+  {% else %}
+  <p id="account-message" class="account-message" role="status" aria-live="polite">{{ t.loading }}</p>
+  {% if returned %}<p class="account-message">{{ t.returned }}</p>{% endif %}
+
+  <section data-account-pane="overview" aria-labelledby="overview-heading">
+    <div class="page-head">
+      <div><h1 id="overview-heading" tabindex="-1">Обзор</h1></div>
+      <button id="refresh" class="button" type="button">{{ t.retry }}</button>
+    </div>
+    <div class="summary-grid">
+      <section class="panel wallet-panel" aria-labelledby="current-heading">
+        <div class="wallet-top">
+          <h2 id="current-heading"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M2 10h20"/></svg>Текущий тариф</h2>
+          <p id="subscription-status" class="status-tag">—</p>
+        </div>
+        <p id="current-plan" class="plan-name">—</p>
+        <p id="period-end" class="subtle"></p>
+        <p id="cancel-status" class="subtle" hidden></p>
+        <div class="actions">
+          <a class="button button-primary" href="#tariffs">Изменить тариф</a>
+          <button id="cancel-subscription" class="button button-danger" type="button" hidden>{{ t.cancel_subscription }}</button>
+        </div>
+      </section>
+      <section class="panel wallet-panel" aria-labelledby="usage-heading">
+        <div class="wallet-top">
+          <h2 id="usage-heading"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>Использование и лимиты</h2>
+        </div>
+        <div id="usage" class="usage-list" aria-live="polite"></div>
+      </section>
+    </div>
+    <div class="info-bar section-block">
+      <div>
+        <p class="subtle">Сервер подключения (плагин и MCP)</p>
+        <code id="account-server">{{ cp_origin }}</code>
+      </div>
+      <button class="button" type="button" data-copy="account-server">Копировать URL</button>
+    </div>
+    <section class="info-bar section-block" aria-labelledby="setup-heading">
+      <div>
+        <h2 id="setup-heading">Быстрый старт</h2>
+        <p class="subtle">Установите Team Relay Sync в Obsidian и войдите в свой аккаунт</p>
+      </div>
+      <a class="button" href="https://community.obsidian.md/plugins/team-relay-sync">Установить плагин →</a>
+    </section>
+    <section class="section-block" aria-labelledby="recent-heading">
+      <div class="section-head">
+        <h2 id="recent-heading">Последние события подписки</h2>
+        <a class="button button-quiet" href="#subscription-history">Вся история →</a>
+      </div>
+      <table class="history-table">
+        <thead><tr><th scope="col">Дата (UTC)</th><th scope="col">Событие</th></tr></thead>
+        <tbody id="history-recent" aria-live="polite"></tbody>
+      </table>
+    </section>
+  </section>
+
+  <section data-account-pane="tariffs" aria-labelledby="tariffs-heading" hidden>
+    <div class="page-head">
+      <div><h1 id="tariffs-heading" tabindex="-1">Тарифы</h1></div>
+      <div id="period" class="period-control" role="group" aria-label="Период оплаты">
+        <button type="button" data-period="month" aria-pressed="true">Месяц</button>
+        <button type="button" data-period="year" aria-pressed="false">Год −20%</button>
+      </div>
+    </div>
+    {% if not checkout_enabled %}
+    <p class="info-bar checkout-unavailable">Для оплаты или выставления счёта напишите на <a href="mailto:to@teamrelay.ru">to@teamrelay.ru</a></p>
+    {% else %}
+    <div id="receipt-field" class="receipt-field" hidden>
+      <label for="receipt-email">Email для чека</label>
+      <input id="receipt-email" type="email" name="receipt_email" autocomplete="email" required
+             value="{{ user.email if user.email_verified else '' }}"
+             aria-describedby="receipt-hint receipt-error">
+      <p id="receipt-hint" class="subtle">На этот адрес придут чеки за подписку и её продления.</p>
+      <p id="receipt-error" class="receipt-error" role="status"></p>
+    </div>
+    {% endif %}
+    <div id="plans" class="plans-grid" aria-live="polite"></div>
+    <section class="info-bar section-block" aria-labelledby="invoice-heading">
+      <div>
+        <h2 id="invoice-heading">Для организаций и ЭДО</h2>
+        <p class="subtle">Оплата по счёту для ИП и ООО</p>
+      </div>
+      <a class="button" href="/account/billing?tab=b2b">Запросить счёт</a>
+    </section>
+  </section>
+
+  <section data-account-pane="subscription-history" aria-labelledby="history-heading" hidden>
+    <div class="page-head">
+      <div><h1 id="history-heading" tabindex="-1">История</h1></div>
+      <div id="history-filter" hidden>
+        <label for="history-search">Поиск по событиям</label>
+        <input id="history-search" type="search">
+      </div>
+    </div>
+    <table class="history-table">
+      <thead><tr><th scope="col">Дата (UTC)</th><th scope="col">Событие</th></tr></thead>
+      <tbody id="history" aria-live="polite"></tbody>
+    </table>
+  </section>
+  {% endif %}
+{% endblock %}

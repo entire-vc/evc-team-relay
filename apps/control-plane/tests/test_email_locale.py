@@ -149,11 +149,11 @@ class TestOtherEmailsFollowLocale:
     @pytest.mark.asyncio
     async def test_ru_password_reset_and_verification_have_russian_bodies(self):
         svc = make_service("ru")
-        html, text = svc._render_template("password-reset", {"reset_url": "https://x/reset"})
+        html, text = svc.render_template("password-reset", {"reset_url": "https://x/reset"})
         assert html is None  # plain-text only, same as English today
         assert "Вы запросили сброс пароля" in text and "https://x/reset" in text
 
-        _, text = svc._render_template("email-verification", {"verification_url": "https://x/v"})
+        _, text = svc.render_template("email-verification", {"verification_url": "https://x/v"})
         assert "Подтвердите адрес электронной почты" in text and "https://x/v" in text
         assert email_i18n.subject("ru", "password_reset") == "Сброс пароля"
 
@@ -178,7 +178,7 @@ class TestLocaleSelection:
         # inside the Russian base layout.
         svc = make_service("ru")
         assert not (TEMPLATE_DIR / "ru" / "lifecycle-no-share-24h.html").exists()
-        html, text = svc._render_template(
+        html, text = svc.render_template(
             "lifecycle-no-share-24h", {"name": "Анна", "unsubscribe_url": "https://x/u"}
         )
         assert "Привет, Анна!" in text

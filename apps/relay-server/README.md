@@ -94,7 +94,7 @@ Self-hosting within your private network gives you complete privacy for your doc
 docker run \
   -v data:/app/data \
   -p 8080:8080 \
-  ghcr.io/entire-vc/evc-relay-server:0.9.9 \
+  ghcr.io/entire-vc/evc-team-relay/relay-server:1.13.11@sha256:14776659274422f5318a52fc75c5ba35a090d48989fea052810a0e7a23ac7d6b \
   http://relay-server.my-network.internal:8080  # Your internal network URL
 ```
 
@@ -161,7 +161,7 @@ prefix = ""
 - **Security vulnerability** — [report it privately](https://github.com/entire-vc/evc-relay-server/security/advisories/new), not as a public issue.
 - **Anything you would rather not discuss in public** — <support@entire.vc>.
 
-Response times and what to put in a bug report are in [SUPPORT.md](SUPPORT.md).
+Response times and what to put in a bug report are in [SUPPORT.md](archive/SUPPORT.md).
 
 
 ## Acknowledgements

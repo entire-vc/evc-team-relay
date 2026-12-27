@@ -5,13 +5,13 @@ Revises: 202607250001
 Create Date: 2026-08-20 00:00:00.000000
 
 Between 2026-07-10 (Helsinki migration) and 2026-08-20 15:53 UTC (EMAIL_ENABLED
-flipped back on, task ac65cfe5), the queue worker marked every row 'sent' the
+flipped back on), the queue worker marked every row 'sent' the
 moment it was claimed, regardless of whether SMTP was even configured — fixed
 in #193, which changed that path to release an unsent claim back to PENDING
 instead. That fix does not touch rows that were ALREADY marked 'sent' before it
 shipped; those are stuck lying about delivery until reconciled here.
 
-Policy (task ac65cfe5, agreed by Bill/Daedalus 2026-08-20): do NOT bulk-resend.
+Reconciliation policy: do NOT bulk-resend.
 The affected rows are 1-40+ days stale by the time this runs; resending e.g. a
 month-old "new login detected" or "you haven't created a share in 24h" reads as
 spam from the product, not a fix, and the real-world harm from the missed send
@@ -40,13 +40,13 @@ branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
 # The exact moment control-plane/email-worker/webhook-worker/lifecycle-worker
-# were recreated with EMAIL_ENABLED=true + real SMTP config live (task
-# ac65cfe5) -- anything marked 'sent' before this was marked so by the old,
+# were recreated with EMAIL_ENABLED=true + real SMTP config live.
+# anything marked 'sent' before this was marked so by the old,
 # buggy claim path and never actually delivered; anything at/after is real.
 CUTOFF = "2026-08-20 15:53:00+00"
 
 RECONCILIATION_NOTE = (
-    "Reconciled 2026-08-20 (task ac65cfe5): EMAIL_ENABLED=false at send time "
+    "Reconciled 2026-08-20: EMAIL_ENABLED=false at send time "
     "(Helsinki migration gap, 2026-07-10..2026-08-20) -- never actually "
     "delivered despite status=sent. Not resent by policy; see task history."
 )
