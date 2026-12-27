@@ -484,7 +484,7 @@ class TestInviteRedemption:
         token = invite_resp.json()["token"]
 
         # invite.email isn't settable via the create API yet (this task is
-        # redeem-side only, per Daedalus's scoping) -- set it directly, the way
+        # redeem-side only) -- set it directly, the way
         # an admin backfill or a future create-path extension would.
         invite = db_session.execute(
             select(models.ShareInvite).where(models.ShareInvite.token == token)

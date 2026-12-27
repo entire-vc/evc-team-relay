@@ -25,12 +25,30 @@ point only when billing is enabled, stub mode is disabled, and
 only after the applicable provider, terms, recurring-payment behavior, and money
 operation permissions have been approved. Catalog availability is not approval.
 
-The server validates the selected product and price against the active catalog
-for its service. It supplies the authenticated identity and a stable retry key to
-the existing subscription API. The browser cannot supply a charge amount or
-return destination. Existing plugin checkout retains `BILLING_RETURN_URL`.
-Browser checkout returns to the configured public URL at
+The server validates the selected product, price, and an attempt-scoped `attempt_nonce`
+against the active catalog for its service. It supplies the authenticated identity and
+an attempt-scoped idempotency key to the existing subscription API, and passes through
+4xx billing errors (such as `409` when an active subscription already exists). The
+browser cannot supply a charge amount or return destination. Existing plugin checkout
+retains `BILLING_RETURN_URL`. Browser checkout returns to the configured public URL at
 `/account/?checkout=returned` instead.
+
+Active or trialing subscriptions hide checkout buttons in the account UI.
+`POST /account/cancel` requires a cookie session and CSRF token. For Entire
+(`BILLING_SERVICE_ID!=relay-ru`), the page includes Terms of Service and Privacy
+Policy links and displays the one-time payment disclaimer when checkout is enabled.
+
+Team Relay RU reads the paid period and scheduled cancellation from the signed-in
+user's entitlements. It uses that subscription ID to read the renewal setting from
+Billing with the same RU scope. Turning off renewal schedules cancellation at the end
+of the paid period and reloads the account. This route stays available when consent
+for new checkouts is disabled.
+
+`BILLING_WEB_RU_AUTO_RENEW_ENABLED` defaults to false. With RU browser checkout
+enabled, it offers an unchecked card renewal option for the monthly and yearly
+Personal and Team prices. Only selecting that option adds `auto_renew=true` and
+`payment_mode=card` to the Billing request. Ordinary card and SBP checkout use the
+one-time payment path.
 
 The return query is informational. It never activates a subscription and does
 not trust a `status=success` or subscription identifier from the browser. It
@@ -48,8 +66,13 @@ month/year prices, and subscription-history isolation. On an approved payment
 path also verify return and authoritative confirmation, with a replayed signed
 notification producing one event.
 
-There is no schema migration. To withdraw account checkout, disable
-`BILLING_WEB_CHECKOUT_ENABLED` and deploy through the instance's existing CI job.
-To withdraw the account itself, deploy the previously verified control-plane
-artifact or a reviewed revert through the same deployment route. Keep the
-existing OAuth configuration and billing catalog intact.
+Deploy the RU candidate with renewal consent disabled. Verify the opt-in, paid
+period, and cancellation on the isolated RU stand with a simulated bank. Enable
+`BILLING_WEB_RU_AUTO_RENEW_ENABLED` in production after Billing confirms the approved
+RU payment path and the coordinated release authorizes the switch.
+
+To withdraw RU checkout consent, set `BILLING_WEB_RU_AUTO_RENEW_ENABLED=false`
+and deploy through the RU control-plane CI job. The account continues to display and
+manage existing renewals. For a control-plane rollback, use the same job with the
+previously verified build pinned by its deployment ref. To withdraw all browser
+checkout, disable `BILLING_WEB_CHECKOUT_ENABLED` and deploy.

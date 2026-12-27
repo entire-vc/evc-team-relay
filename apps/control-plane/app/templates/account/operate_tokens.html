@@ -1,0 +1,108 @@
+{% extends 'account/operate.html' %}
+{% set account_section = 'tokens' %}
+{% block title %}Ключи доступа{% endblock %}
+{% block head %}<script src="/static/js/account-operate.js" defer></script>{% endblock %}
+{% block content %}
+  <div class="page-head">
+    <div>
+      <h1>Ключи доступа</h1>
+      <p class="page-sub">Ключ даёт AI-агенту доступ к выбранной папке. Вы можете отозвать его в любой момент.</p>
+    </div>
+  </div>
+  {% if flash_message %}<p class="account-message" role="status">Ключ отозван</p>{% endif %}
+  {% if error %}
+  <p class="account-message is-error" role="alert">
+    {% if key_limit is defined %}Достигнут лимит активных ключей на папку ({{ key_limit }}).{% else %}Не удалось выполнить операцию с ключом.{% endif %}
+  </p>
+  {% endif %}
+
+  {% if shares %}
+  <form method="post" action="/account/tokens/create" class="create-grid">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <label for="label">Название ключа
+      <input type="text" id="label" name="label" placeholder="Например, claude-specs" maxlength="255" required>
+    </label>
+    <label for="share_id">Папка
+      <select id="share_id" name="share_id" required>
+        {% for share in shares %}<option value="{{ share.id }}">{{ share.path or share.vault_name or 'Корень' }} ({{ share.kind.value }})</option>{% endfor %}
+      </select>
+    </label>
+    <label for="scope_mode">Права
+      <select id="scope_mode" name="scope_mode">
+        <option value="read_write" selected>Чтение и запись</option>
+        <option value="read">Только чтение</option>
+      </select>
+    </label>
+    <button class="button button-primary" type="submit">Создать ключ</button>
+  </form>
+  {% else %}
+  <p class="account-message">Создайте общую папку в плагине, чтобы выпустить для неё ключ.</p>
+  {% endif %}
+
+  {% if created_key %}
+  <section class="secret-reveal" aria-labelledby="created-heading">
+    <h2 id="created-heading">Ключ создан</h2>
+    <p>Скопируйте ключ сейчас. Он показывается один раз.</p>
+    <div class="secret-row">
+      <code id="created-agent-key">{{ created_key }}</code>
+      <button class="button button-primary" type="button" data-copy="created-agent-key">Копировать</button>
+    </div>
+  </section>
+  {% endif %}
+
+  <section class="section-block" aria-labelledby="keys-heading">
+    <div class="section-head"><h2 id="keys-heading">Активные ключи</h2></div>
+    {% if keys %}
+    <ul class="ledger">
+      {% for key in keys %}
+      <li class="ledger-row">
+        <div>
+          <strong>{{ key.label }}</strong>
+          <p class="subtle">
+            {{ key.share_name }} ({{ key.share_kind }})
+            {% if key.created_at %} · создан {{ key.created_at.strftime('%d.%m.%Y') }}{% endif %}
+          </p>
+          {% if key.last_used_at %}<p class="subtle">Последнее использование {{ key.last_used_at.strftime('%d.%m.%Y %H:%M') }} (UTC)</p>{% endif %}
+        </div>
+        <div class="actions">
+          <code class="scope-tag">{{ key.scopes | join(' + ') }}</code>
+          <form method="post" action="/account/tokens/{{ key.id }}/revoke">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <button type="submit" class="button button-danger" aria-label="Отозвать ключ {{ key.label }}">Отозвать</button>
+          </form>
+        </div>
+      </li>
+      {% endfor %}
+    </ul>
+    {% else %}
+    <p class="subtle">Активных ключей пока нет.</p>
+    {% endif %}
+  </section>
+
+  <section class="section-block" aria-labelledby="connection-heading">
+    <div class="section-head"><h2 id="connection-heading">Подключение к AI-клиенту</h2></div>
+    <div class="dark-code">
+      <div class="dark-code-head">
+        <div class="code-controls" role="group" aria-label="Примеры подключения">
+          <button type="button" data-snippet="mcp-snippet" aria-controls="mcp-snippet" aria-pressed="true">Claude / Cursor (MCP)</button>
+          <button type="button" data-snippet="curl-snippet" aria-controls="curl-snippet" aria-pressed="false">REST API (curl)</button>
+        </div>
+        <button class="button button-quiet" type="button" data-copy="mcp-snippet" id="copy-snippet">Копировать</button>
+      </div>
+      <pre id="mcp-snippet" tabindex="0"><code>{
+  "mcpServers": {
+    "team-relay": {
+      "command": "uvx",
+      "args": ["evc-team-relay-mcp"],
+      "env": {
+        "RELAY_CP_URL": "{{ cp_origin }}",
+        "RELAY_AGENT_KEY": "ВАШ_КЛЮЧ"
+      }
+    }
+  }
+}</code></pre>
+      <pre id="curl-snippet" tabindex="0" hidden><code>curl --fail-with-body '{{ cp_origin }}/v1/web/agent-key' \
+  -H 'X-Agent-Key: ВАШ_КЛЮЧ'</code></pre>
+    </div>
+  </section>
+{% endblock %}

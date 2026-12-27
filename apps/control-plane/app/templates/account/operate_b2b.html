@@ -1,0 +1,97 @@
+{% extends 'account/operate.html' %}
+{% set account_section = 'b2b' %}
+{% block title %}Счёт для юрлиц / ЭДО{% endblock %}
+{% block head %}
+{% if user %}<script src="/static/js/account-b2b.js" defer></script>{% endif %}
+{% endblock %}
+{% block content %}
+{% if not user %}
+  <section class="operate-auth panel">
+    <h1>Счёт для юрлиц / ЭДО</h1>
+    <p>Войдите в личный кабинет, чтобы выставить счёт и открыть историю счетов.</p>
+    {% include 'account/oauth_error.html' %}
+    {% for provider in oauth_providers %}
+    <!-- nosemgrep: generic.html-templates.security.var-in-href.var-in-href -->
+    <a class="button button-primary" href="{{ provider.authorize_url }}">Войти через Prototypes</a>
+    {% else %}{% if not password_login_url %}<p role="status">Вход временно недоступен.</p>{% endif %}{% endfor %}
+    {% if password_login_url %}
+    <!-- nosemgrep: generic.html-templates.security.var-in-href.var-in-href -->
+    <p><a href="{{ password_login_url }}">Войти с паролем</a></p>
+    {% endif %}
+  </section>
+{% else %}
+  <div class="page-head"><h1>Счёт для юрлиц / ЭДО</h1></div>
+  <div id="account-b2b" data-csrf-token="{{ csrf_token }}">
+    <p id="b2b-status" class="account-message" role="status">Загружаем счета…</p>
+    <div id="b2b-unavailable" class="info-bar" role="status" hidden>
+      <p>Выставление счетов в кабинете пока недоступно. Запросить счёт можно по адресу <a href="mailto:to@teamrelay.ru">to@teamrelay.ru</a>.</p>
+    </div>
+    <div id="b2b-content" hidden>
+      <section class="panel invoice-panel" aria-labelledby="b2b-form-heading">
+        <h2 id="b2b-form-heading">Реквизиты для счёта</h2>
+        <form id="b2b-form">
+          <div class="invoice-fields">
+            <label>ИНН
+              <input name="inn" inputmode="numeric" pattern="[0-9]{10}|[0-9]{12}" maxlength="12" aria-describedby="b2b-lookup-status" required>
+            </label>
+            <label id="b2b-kpp" hidden>КПП
+              <input name="kpp" inputmode="numeric" pattern="[0-9]{9}" maxlength="9">
+            </label>
+            <p id="b2b-lookup-status" class="subtle invoice-wide" role="status"></p>
+            <label>Наименование
+              <input name="name" autocomplete="organization" maxlength="300" required>
+            </label>
+            <label>Юридический адрес
+              <input name="legal_address" autocomplete="off" maxlength="500" required>
+            </label>
+            <label>Email для счёта
+              <input name="email" type="email" autocomplete="email" value="{{ user.email }}" maxlength="254" required>
+            </label>
+            <label>Оператор ЭДО
+              <select name="edo_operator">
+                <option value="">Не указан</option>
+                <option value="Диадок">Диадок</option>
+                <option value="СБИС">СБИС</option>
+                <option value="Такском">Такском</option>
+                <option value="Точка">Точка</option>
+                <option value="Другой">Другой</option>
+              </select>
+            </label>
+            <label class="invoice-wide">Тариф и период
+              <select id="b2b-plan" name="plan" required>
+                <option value="">Выберите тариф и период</option>
+              </select>
+            </label>
+          </div>
+          <div class="actions">
+            <button type="submit" class="button button-primary" disabled>Сформировать счёт</button>
+            <output id="b2b-total" for="b2b-plan" class="subtle"></output>
+          </div>
+          <p id="b2b-form-status" class="account-message" role="status"></p>
+        </form>
+        <div id="b2b-created" class="info-bar" role="status" hidden></div>
+      </section>
+      <section class="section-block" aria-labelledby="b2b-history-heading">
+        <div class="section-head">
+          <h2 id="b2b-history-heading">История счетов</h2>
+          <button type="button" class="button" id="b2b-refresh">Обновить</button>
+        </div>
+        <p id="b2b-history-status" class="account-message" role="status"></p>
+        <div id="b2b-history-scroll" class="invoice-table-scroll" tabindex="0" role="region" aria-labelledby="b2b-history-heading" hidden>
+          <table class="history-table">
+            <thead><tr>
+              <th scope="col">Номер</th><th scope="col">Дата</th><th scope="col">Тариф</th>
+              <th scope="col">Сумма</th><th scope="col">Статус</th><th scope="col">Акт / УПД</th><th scope="col">Действия</th>
+            </tr></thead>
+            <tbody id="b2b-history"></tbody>
+          </table>
+        </div>
+        <div id="b2b-pager" class="actions" hidden>
+          <button type="button" class="button" id="b2b-prev">Назад</button>
+          <button type="button" class="button" id="b2b-next">Далее</button>
+        </div>
+      </section>
+    </div>
+  </div>
+{% endif %}
+{% endblock %}

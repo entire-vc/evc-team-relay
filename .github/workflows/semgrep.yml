@@ -1,5 +1,5 @@
 name: semgrep
-# SAST for private repo (no GHAS license needed). Owner: Garfield (CI 1.9).
+# SAST for private repo (no GHAS license needed).
 # semgrep ci is diff-aware on PRs: only NEW findings vs. merge-base fail the check.
 # The push-to-main run does a full audit scan (informational backlog view).
 on:

@@ -56,9 +56,7 @@ def set_setting(db: Session, key: str, value: str) -> None:
 def _this_instance_origin() -> str | None:
     """This instance's own externally-reachable origin, no trailing slash.
 
-    Priority: settings.control_plane_public_url (Daedalus's review on
-    #5f51a2dd, correcting an earlier wrong claim in this function that the
-    field is "never wired" — docker-compose.yml's control-plane service has
+    Priority: settings.control_plane_public_url (docker-compose.yml's control-plane service has
     no CONTROL_PLANE_PUBLIC_URL in its `environment:` block, but it does have
     `env_file: ./.env`, which loads the WHOLE file into the container, not
     just keys also listed under `environment:`. Confirmed live inside both
@@ -100,7 +98,7 @@ def _absolutize(url: str, origin: str | None) -> str:
 
     logo_url/favicon_url are consumed by clients with no page to resolve a
     relative path against — the Obsidian plugin's server list, in
-    particular, has no base URL of its own (#5f51a2dd: an instance that
+    particular, has no base URL of its own (an instance that
     never set an explicit absolute branding URL served a bare
     "/static/img/..." path, which the plugin could not render). Already-
     absolute URLs (any scheme, e.g. "http://"/"https://") pass through

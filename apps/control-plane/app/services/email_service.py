@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import smtplib
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from pathlib import Path
@@ -25,6 +25,7 @@ from app.core.config import Settings, get_settings
 from app.core.logging import get_logger
 from app.db.models import EmailQueue, EmailStatus, UserEmailPreferences
 from app.services import email_i18n
+from app.services.email_suppression import is_suppressed_test_email
 from app.services.instance_settings_service import get_branding
 
 if TYPE_CHECKING:
@@ -46,6 +47,7 @@ EMAIL_TYPE_LIFECYCLE_INACTIVE_AFTER_SHARE = "lifecycle_inactive_after_share"
 EMAIL_TYPE_BILLING_CANCELLATION_DELETION_SCHEDULED = "billing_cancellation_deletion_scheduled"
 EMAIL_TYPE_BILLING_CANCELLATION_DELETION_EXECUTED = "billing_cancellation_deletion_executed"
 EMAIL_TYPE_BILLING_PAYMENT_FAILED = "billing_payment_failed"
+EMAIL_TYPE_BILLING_RENEWAL_UPCOMING = "billing_renewal_upcoming"
 
 # Retry intervals for email queue (seconds). TR-35: matches the webhook
 # worker's schedule (webhook_service.RETRY_INTERVALS) — 3 attempts over
@@ -73,16 +75,27 @@ class EmailService:
         if settings is None:
             settings = get_settings()
 
+        self.hosted_locale = email_i18n.hosted_locale(
+            settings.control_plane_public_url, str(settings.relay_public_url)
+        )
+        self.relay_http_url = (
+            str(settings.relay_public_url).replace("wss://", "https://").replace("ws://", "http://")
+        )
+        self.control_plane_url = email_i18n.HOSTED_CONTROL_PLANES.get(
+            self.hosted_locale, self.relay_http_url.rstrip("/")
+        )
         self.smtp_host = settings.smtp_host
         self.smtp_port = settings.smtp_port
         self.smtp_user = settings.smtp_user
         self.smtp_password = settings.smtp_password
         self.smtp_use_tls = settings.smtp_use_tls
-        self.from_email = settings.email_from
-        self.reply_to = settings.email_reply_to
+        self.from_email, self.reply_to = email_i18n.HOSTED_SENDERS.get(
+            self.hosted_locale, (settings.email_from, settings.email_reply_to)
+        )
         self.email_enabled = settings.email_enabled
+        self.extra_suppressed_email_patterns = settings.extra_suppressed_email_patterns
         self.server_name = settings.server_name
-        self.locale = email_i18n.normalize_locale(settings.email_locale)
+        self.locale = self.hosted_locale or email_i18n.normalize_locale(settings.email_locale)
 
         # Initialize Jinja2 environment
         self._init_templates()
@@ -96,6 +109,9 @@ class EmailService:
             locale_dir = TEMPLATE_DIR / self.locale
             if self.locale != email_i18n.DEFAULT_LOCALE and locale_dir.is_dir():
                 search_path.insert(0, str(locale_dir))
+            if self.hosted_locale:
+                hosted = TEMPLATE_DIR / "hosted"
+                search_path[:0] = [str(hosted / self.locale), str(hosted)]
             self.jinja_env = Environment(
                 loader=FileSystemLoader(search_path),
                 autoescape=select_autoescape(["html", "xml"]),
@@ -104,18 +120,25 @@ class EmailService:
             self.jinja_env.filters["kind_label"] = lambda v: email_i18n.share_kind_label(
                 self.locale, v
             )
+            if self.hosted_locale:
+                self.jinja_env.filters["hosted_link_target"] = self._hosted_link_target
         else:
             logger.warning(f"Email template directory not found: {TEMPLATE_DIR}")
             self.jinja_env = None
 
+    def _hosted_link_target(self, url: str) -> str:
+        """Validate the public origin before inserting a URL after a literal HTTPS scheme."""
+        if not url.startswith(f"{self.control_plane_url}/"):
+            raise ValueError("Email link must use the hosted control-plane HTTPS origin")
+        return url.removeprefix("https://")
+
     def _get_base_context(self, db: Session | None = None) -> dict:
         """Get base context for all email templates."""
-        settings = get_settings()
         ctx = {
-            "server_name": self.server_name,
-            "base_url": str(settings.relay_public_url)
-            .replace("wss://", "https://")
-            .replace("ws://", "http://"),
+            "server_name": "Team Relay" if self.hosted_locale else self.server_name,
+            "base_url": self.relay_http_url,
+            "account_url": f"{self.control_plane_url}/account/",
+            "logo_url": email_i18n.HOSTED_LOGOS.get(self.hosted_locale),
             "timestamp": email_i18n.format_datetime(
                 self.locale, datetime.now(timezone.utc), seconds=True
             ),
@@ -123,7 +146,7 @@ class EmailService:
             "year": datetime.now().year,
         }
         # Include branding from instance settings if DB available
-        if db is not None:
+        if db is not None and not self.hosted_locale:
             try:
                 branding = get_branding(db)
                 ctx["branding"] = branding
@@ -134,7 +157,7 @@ class EmailService:
                 pass
         return ctx
 
-    def _render_template(
+    def render_template(
         self, template_name: str, context: dict, db: Session | None = None
     ) -> tuple[str | None, str | None]:
         """Render email template.
@@ -158,15 +181,31 @@ class EmailService:
             html_template = self.jinja_env.get_template(f"{template_name}.html")
             html_content = html_template.render(**full_context)
         except Exception as e:
-            logger.warning(f"Failed to render HTML template {template_name}: {e}")
+            logger.warning(
+                "Failed to render HTML email template", extra={"error_type": type(e).__name__}
+            )
 
         try:
             text_template = self.jinja_env.get_template(f"{template_name}.txt")
             text_content = text_template.render(**full_context)
         except Exception as e:
-            logger.warning(f"Failed to render text template {template_name}: {e}")
+            logger.warning(
+                "Failed to render text email template", extra={"error_type": type(e).__name__}
+            )
 
+        if self.hosted_locale and not (html_content and text_content):
+            return None, None
         return html_content, text_content
+
+    def _matches_hosted_brand(self, html_body: str | None) -> bool:
+        if not self.hosted_locale:
+            return True
+        logo = email_i18n.HOSTED_LOGOS[self.hosted_locale]
+        return bool(
+            html_body
+            and html_body.startswith(f'<!DOCTYPE html>\n<html lang="{self.locale}">')
+            and f'src="{logo}"' in html_body
+        )
 
     def _create_mime_message(
         self, to_email: str, subject: str, text_body: str, html_body: str | None = None
@@ -225,29 +264,15 @@ class EmailService:
             server.send_message(msg)
             server.quit()
 
-            logger.info(
-                "Email sent successfully",
-                extra={"to": msg["To"], "subject": msg["Subject"]},
-            )
+            logger.info("Email sent successfully")
             return True
 
         except Exception as e:
             logger.error(
                 "Failed to send email via SMTP",
-                extra={"to": msg["To"], "error": str(e)},
+                extra={"error_type": type(e).__name__},
             )
             return False
-
-    def _log_email(self, to_email: str, subject: str, body: str, email_type: str) -> None:
-        """Log email to console (for development/testing)."""
-        logger.info(
-            f"[EMAIL] {email_type}",
-            extra={
-                "to": to_email,
-                "subject": subject,
-                "body_preview": body[:200] + "..." if len(body) > 200 else body,
-            },
-        )
 
     async def send_email(
         self,
@@ -264,14 +289,21 @@ class EmailService:
             subject: Email subject
             text_body: Plain text body
             html_body: Optional HTML body
-            email_type: Email type for logging/metrics
+            email_type: Email category supplied by the caller
 
         Returns:
-            True if sent successfully. False if disabled (TR-04, #ac65cfe5)
-            or delivery failed — either way, no email left the building.
+            True on successful delivery. False on suppression, disabled transport,
+            or delivery failure.
         """
+        if is_suppressed_test_email(to_email, self.extra_suppressed_email_patterns):
+            return False
+
         if not self.email_enabled:
-            self._log_email(to_email, subject, text_body, email_type)
+            logger.info("Email delivery disabled", extra={"email_enabled": False})
+            return False
+
+        if not self._matches_hosted_brand(html_body):
+            logger.error("Hosted email is missing its branded template")
             return False
 
         msg = self._create_mime_message(to_email, subject, text_body, html_body)
@@ -287,7 +319,7 @@ class EmailService:
         email_type: str,
         *,
         commit: bool = True,
-    ) -> EmailQueue:
+    ) -> EmailQueue | None:
         """Queue email for async delivery.
 
         Args:
@@ -304,10 +336,12 @@ class EmailService:
                 of leaving an email queued with no record that it was sent.
 
         Returns:
-            Created EmailQueue instance. `id` is populated either way (a
-            client-side default), but server-generated fields like
-            `created_at` stay unset until whoever commits refreshes it.
+            Created EmailQueue instance, or None for a suppressed recipient.
+            With commit=False, database-generated values are available after flush.
         """
+        if is_suppressed_test_email(to_email, self.extra_suppressed_email_patterns):
+            return None
+
         email = EmailQueue(
             to_email=to_email,
             subject=subject,
@@ -325,12 +359,7 @@ class EmailService:
 
         logger.info(
             "Email queued",
-            extra={
-                "email_id": str(email.id),
-                "to": to_email,
-                "type": email_type,
-                "committed": commit,
-            },
+            extra={"email_id": str(email.id), "committed": commit},
         )
 
         return email
@@ -345,20 +374,47 @@ class EmailService:
         Returns:
             True if sent successfully
         """
+        if is_suppressed_test_email(email.to_email, self.extra_suppressed_email_patterns):
+            email.status = EmailStatus.FAILED
+            email.error_message = "Suppressed test recipient; no SMTP attempt"
+            email.next_retry_at = None
+            email.claimed_at = None
+            db.add(email)
+            db.commit()
+            return False
+
         if not self.email_enabled:
-            # TR-04 (#ac65cfe5): a disabled transport is not a delivery
+            # A disabled transport is not a delivery
             # outcome — it must not fabricate SENT (the row would then lie
             # forever about having reached the recipient) and must not burn
             # retry budget on an attempt that never touched SMTP. Release
             # the SENDING claim back to PENDING, untouched attempt_count,
             # so the next worker cycle — or the moment EMAIL_ENABLED flips
             # back on — picks it up for a real send.
-            self._log_email(email.to_email, email.subject, email.body_text, email.email_type)
+            logger.info(
+                "Email delivery disabled",
+                extra={"email_enabled": False, "email_id": str(email.id)},
+            )
             email.status = EmailStatus.PENDING
             email.claimed_at = None
             email.error_message = "Email delivery disabled (EMAIL_ENABLED=false); not sent"
             db.add(email)
             db.commit()
+            return False
+
+        if not self._matches_hosted_brand(email.body_html):
+            # Legacy queue entries store rendered bodies; there is no template
+            # context to safely recover their language, links or event details.
+            email.status = EmailStatus.FAILED
+            email.claimed_at = None
+            email.next_retry_at = None
+            email.error_message = "Email body does not match the hosted brand; regenerate to send"
+            db.add(email)
+            db.commit()
+            logger.warning(
+                "Held queued email with obsolete branding",
+                extra={"email_id": str(email.id), "locale": self.locale},
+            )
             return False
 
         email.attempt_count += 1
@@ -655,7 +711,7 @@ class EmailService:
         """
         subject = email_i18n.subject(self.locale, "invite_notification", share_path=share_path)
 
-        html_body, text_body = self._render_template(
+        html_body, text_body = self.render_template(
             "invite-notification",
             {
                 "inviter_email": inviter_email,
@@ -724,7 +780,7 @@ class EmailService:
             share_path=share_path,
         )
 
-        html_body, text_body = self._render_template(
+        html_body, text_body = self.render_template(
             "invite-accepted",
             {
                 "new_member_email": new_member_email,
@@ -776,7 +832,7 @@ class EmailService:
 
         subject = email_i18n.subject(self.locale, "member_added", share_path=share_path)
 
-        html_body, text_body = self._render_template(
+        html_body, text_body = self.render_template(
             "member-added",
             {
                 "adder_email": adder_email,
@@ -824,7 +880,7 @@ class EmailService:
 
         subject = email_i18n.subject(self.locale, "share_deleted", share_path=share_path)
 
-        html_body, text_body = self._render_template(
+        html_body, text_body = self.render_template(
             "share-deleted",
             {
                 "share_path": share_path,
@@ -860,7 +916,7 @@ class EmailService:
         """
         subject = email_i18n.subject(self.locale, "password_reset")
 
-        html_body, text_body = self._render_template(
+        html_body, text_body = self.render_template(
             "password-reset",
             {"reset_url": reset_url, "recipient_email": to_email},
         )
@@ -888,7 +944,7 @@ class EmailService:
         """
         subject = email_i18n.subject(self.locale, "email_verification")
 
-        html_body, text_body = self._render_template(
+        html_body, text_body = self.render_template(
             "email-verification",
             {"verification_url": verification_url, "recipient_email": to_email},
         )
@@ -927,8 +983,12 @@ class EmailService:
             True if queued successfully
         """
         subject = email_i18n.subject(self.locale, "security_new_session")
+        unknown = "Неизвестно" if self.hosted_locale == "ru" else "Unknown"
+        unknown_device = (
+            "Неизвестное устройство" if self.hosted_locale == "ru" else "Unknown device"
+        )
 
-        html_body, text_body = self._render_template(
+        html_body, text_body = self.render_template(
             "security-new-session",
             {
                 # X-Device-Name is optional and no client we ship (curl, our own
@@ -937,9 +997,9 @@ class EmailService:
                 # have, the User-Agent, and made every real alert say "Unknown"
                 # (TR follow-up to #228403f8). "curl/8.5.0" / "obsidian/1.6.7" is
                 # more honest than a fixed placeholder even unparsed.
-                "device_name": device_name or user_agent or "Unknown device",
-                "ip_address": ip_address or "Unknown",
-                "user_agent": user_agent or "Unknown",
+                "device_name": device_name or user_agent or unknown_device,
+                "ip_address": ip_address or unknown,
+                "user_agent": user_agent or unknown,
                 "recipient_email": to_email,
             },
         )
@@ -983,7 +1043,7 @@ class EmailService:
         """
         subject = email_i18n.subject(self.locale, "security_password_changed")
 
-        html_body, text_body = self._render_template(
+        html_body, text_body = self.render_template(
             "security-password-changed",
             {
                 "changed_by_admin": changed_by_admin,
@@ -1027,7 +1087,7 @@ class EmailService:
             deletion_date=formatted_date,
         )
 
-        html_body, text_body = self._render_template(
+        html_body, text_body = self.render_template(
             "billing-cancellation-deletion-scheduled",
             {
                 "deletion_date": formatted_date,
@@ -1062,7 +1122,7 @@ class EmailService:
         """Confirm to a user that their share data has been deleted (offer §13.3)."""
         subject = email_i18n.subject(self.locale, "billing_cancellation_deletion_executed")
 
-        html_body, text_body = self._render_template(
+        html_body, text_body = self.render_template(
             "billing-cancellation-deletion-executed",
             {"recipient_email": to_email},
             db=db,
@@ -1092,7 +1152,7 @@ class EmailService:
         """Warn a user that a subscription charge failed (offer §6.5)."""
         subject = email_i18n.subject(self.locale, "billing_payment_failed")
 
-        html_body, text_body = self._render_template(
+        html_body, text_body = self.render_template(
             "billing-payment-failed",
             {"recipient_email": to_email},
             db=db,
@@ -1113,6 +1173,37 @@ class EmailService:
             EMAIL_TYPE_BILLING_PAYMENT_FAILED,
         )
         return True
+
+    def queue_billing_renewal_notice(
+        self, db: Session, to_email: str, renewal_date: date, amount_minor: int
+    ) -> EmailQueue | None:
+        """Queue a Team Relay RU renewal notice in the webhook transaction."""
+        subject = email_i18n.SUBJECTS["ru"].get(EMAIL_TYPE_BILLING_RENEWAL_UPCOMING)
+        if not self.email_enabled or self.locale != "ru" or not subject:
+            return None
+
+        rubles, kopecks = divmod(amount_minor, 100)
+        amount = f"{rubles},{kopecks:02d}" if kopecks else str(rubles)
+        html_body, text_body = self.render_template(
+            "billing-renewal-upcoming",
+            {
+                "renewal_date": renewal_date.strftime("%d.%m.%Y"),
+                "amount": amount,
+            },
+            db=db,
+        )
+        if not text_body or not html_body or not self._matches_hosted_brand(html_body):
+            return None
+
+        return self.queue_email(
+            db,
+            to_email,
+            subject,
+            text_body,
+            html_body,
+            EMAIL_TYPE_BILLING_RENEWAL_UPCOMING,
+            commit=False,
+        )
 
 
 # Singleton instance

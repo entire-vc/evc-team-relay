@@ -1,0 +1,10 @@
+Hi {{ name }}, your shared folder is live. Here are two features teams usually turn on next:
+
+1. Connect Claude Code or Cursor via MCP to give agents scoped access to your shared project specs.
+2. Publish a note or folder from Obsidian and share it with clients or stakeholders, with optional password protection.
+
+See the MCP and Web Publish guide: https://entire.vc/team-relay/
+If you need help, reply to this email.
+
+Team Relay by Entire VC · https://entire.vc/team-relay/
+Unsubscribe from setup tips: {{ unsubscribe_url }}

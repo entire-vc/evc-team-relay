@@ -269,13 +269,10 @@ class TestLifecycleArgusSuppressionT1:
             patch("app.services.lifecycle_service._lifecycle_opt_in", return_value=True),
             patch("app.services.lifecycle_service._total_sent_count", return_value=0),
             patch("app.services.argus_service.is_suppressed", return_value=False),
-            patch(
-                "app.services.lifecycle_service._render_template",
-                return_value=("<html>", "text"),
-            ),
             patch("app.services.lifecycle_service._template_context", return_value={}),
             patch("app.services.lifecycle_service.get_email_service") as mock_email,
         ):
+            mock_email.return_value.render_template.return_value = ("<html>", "text")
             db.execute.return_value.scalars.return_value.all.return_value = [user]
             sent = process_t1_no_share_24h(db, launch_cutoff)
 

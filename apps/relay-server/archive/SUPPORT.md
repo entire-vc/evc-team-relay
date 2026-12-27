@@ -43,7 +43,7 @@ the thread than go quiet.
 ## What is not handled here
 
 This repository is a fork of [`No-Instructions/relay-server`](https://github.com/No-Instructions/relay-server),
-and it builds exactly one thing: the Rust `relay` binary in [`crates/`](crates/).
+and it builds exactly one thing: the Rust `relay` binary in [`crates/`](../crates/).
 
 - **A problem with Relay (relay.md), the upstream product** — that is a different team. Their
   channels are on their own repository; we cannot action their bugs here.

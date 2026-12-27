@@ -333,11 +333,9 @@ async def request_password_reset(
 
     # If user exists, send reset email in background
     if reset_token:
-        # Build reset URL
-        reset_url = f"{request.base_url}auth/password-reset/{reset_token}"
-
-        # Send email in background task
         email_svc = email_service.EmailService(settings)
+        base_url = email_svc.control_plane_url if email_svc.hosted_locale else str(request.base_url)
+        reset_url = f"{base_url.rstrip('/')}/auth/password-reset/{reset_token}"
         background_tasks.add_task(email_svc.send_password_reset, payload.email, reset_url)
 
         # Log password reset request
@@ -521,11 +519,9 @@ async def request_email_verification(
         db, current_user.id, expires_hours=settings.email_verification_expire_hours
     )
 
-    # Build verification URL
-    verification_url = f"{request.base_url}auth/email/verify/{verification_token}"
-
-    # Send email in background task
     email_svc = email_service.EmailService(settings)
+    base_url = email_svc.control_plane_url if email_svc.hosted_locale else str(request.base_url)
+    verification_url = f"{base_url.rstrip('/')}/auth/email/verify/{verification_token}"
     background_tasks.add_task(
         email_svc.send_verification_email, current_user.email, verification_url
     )

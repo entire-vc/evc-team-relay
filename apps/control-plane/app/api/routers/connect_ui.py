@@ -16,6 +16,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 from slowapi import Limiter
 from sqlalchemy import func, select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.api import deps
@@ -35,7 +36,13 @@ from app.services import (
     session_service,
     totp_service,
 )
-from app.utils.url import build_connect_oauth_url, get_base_url
+from app.utils.url import (
+    ACCOUNT_B2B_URL,
+    ACCOUNT_OAUTH_HEADERS,
+    build_connect_oauth_url,
+    get_base_url,
+    sanitize_account_return_path,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -64,15 +71,16 @@ def _sanitize_return_path(raw: str | None, default: str = "/connect") -> str:
         return default
     if any(ch in raw for ch in ("\r", "\n", "\\")):
         return default
-    parsed = urlsplit(raw)
+    if raw.startswith("/account"):
+        return sanitize_account_return_path(raw) or default
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        return default
     if parsed.scheme or parsed.netloc:
         return default
     path = parsed.path
-    if not (
-        path == "/connect"
-        or path.startswith("/connect/")
-        or path in ("/account", "/account/", "/account/tokens")
-    ):
+    if path != "/connect" and not path.startswith("/connect/"):
         return default
     return f"{path}?{parsed.query}" if parsed.query else path
 
@@ -132,18 +140,53 @@ def _build_oauth_providers(
     next_path: str,
 ) -> list[dict[str, str]]:
     providers = oauth_service.get_oauth_providers(db)
-    if not providers:
-        return []
-    base_url = get_base_url(request)
     safe_next = _sanitize_return_path(next_path)
+    return _oauth_provider_links(request, providers, safe_next)
+
+
+def _oauth_provider_links(
+    request: Request,
+    providers: list[models.OAuthProvider],
+    next_path: str,
+) -> list[dict[str, str]]:
+    base_url = get_base_url(request)
     return [
         {
             "name": p.name,
             "display_name": p.name.title(),
-            "authorize_url": build_connect_oauth_url(base_url, p.name, safe_next),
+            "authorize_url": build_connect_oauth_url(base_url, p.name, next_path),
         }
         for p in providers
     ]
+
+
+def _account_oauth_options(
+    request: Request, db: Session, next_path: str
+) -> tuple[list[dict[str, str]], RedirectResponse | None]:
+    try:
+        providers = oauth_service.get_oauth_providers(db)
+    except SQLAlchemyError:
+        db.rollback()
+        logger.warning("Could not load OAuth providers for account sign-in")
+        return [], None
+
+    available = [
+        provider for provider in providers if oauth_service.is_provider_configured(provider)
+    ]
+    if (
+        len(providers) == 1
+        and available
+        and available[0].name == "casdoor"
+        and not get_settings().account_password_login_enabled
+        and "error" not in request.query_params
+        and request.query_params.get("logged_out") != "1"
+    ):
+        return [], RedirectResponse(
+            f"/v1/auth/oauth/casdoor/login?next={quote(next_path, safe='')}",
+            status_code=303,
+            headers=ACCOUNT_OAUTH_HEADERS,
+        )
+    return _oauth_provider_links(request, available, next_path), None
 
 
 def _render_html(
@@ -311,6 +354,9 @@ def connect_page(
             csrf_token=csrf_token,
             no_store=True,
         )
+
+    if _sanitize_return_path(next) == ACCOUNT_B2B_URL:
+        return RedirectResponse(ACCOUNT_B2B_URL, status_code=302)
 
     if not code or not code.strip():
         return _render_html(
@@ -768,6 +814,9 @@ def account_tokens_page(
     """List active agent keys across the signed-in user's owned shares."""
     user = _get_current_user_from_cookie(request, db)
     if not user:
+        _, redirect = _account_oauth_options(request, db, "/account/tokens")
+        if redirect:
+            return redirect
         return RedirectResponse("/connect?next=/account/tokens", status_code=302)
 
     csrf_token = _get_or_create_csrf_token(request)
@@ -779,6 +828,7 @@ def account_tokens_page(
         request,
         "connect/account_tokens.html",
         {
+            "is_ru": get_settings().billing_service_id == "relay-ru",
             "user": user,
             "shares": owned_shares,
             "keys": active_keys,
@@ -847,9 +897,11 @@ def account_tokens_create(
             request,
             "connect/account_tokens.html",
             {
+                "is_ru": settings.billing_service_id == "relay-ru",
                 "user": user,
                 "shares": _get_owned_shares(db, user.id),
                 "keys": _get_active_owned_keys(db, user.id),
+                "key_limit": settings.agent_key_max_per_share,
                 "error": (
                     f"Share has reached the maximum of {settings.agent_key_max_per_share} "
                     "active agent keys."
@@ -893,6 +945,7 @@ def account_tokens_create(
         request,
         "connect/account_tokens.html",
         {
+            "is_ru": settings.billing_service_id == "relay-ru",
             "user": user,
             "shares": _get_owned_shares(db, user.id),
             "keys": _get_active_owned_keys(db, user.id),

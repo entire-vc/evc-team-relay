@@ -1,0 +1,11 @@
+Hi {{ name }}, welcome to Team Relay! We noticed you haven’t connected your first shared folder yet.
+
+1. Install Team Relay from Obsidian’s Community plugins.
+2. Sign in to connect to your relay server.
+3. Right-click a folder and select Share via Team Relay.
+
+Open the 2-minute Quickstart: https://entire.vc/team-relay/#howitworks
+If you need help, reply to this email.
+
+Team Relay by Entire VC · https://entire.vc/team-relay/
+Unsubscribe from setup tips: {{ unsubscribe_url }}

@@ -458,6 +458,8 @@ class NotificationService:
 
         # Send email to recipient if provided
         if recipient_email:
+            if self.email_service.hosted_locale:
+                invite_url = f"{self.email_service.control_plane_url}/invite/{invite.token}/page"
             await self.email_service.send_invite_notification(
                 db,
                 recipient_email,

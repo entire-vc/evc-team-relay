@@ -1,0 +1,25 @@
+{% extends "base.html" %}
+{% block title %}Ready to share your first Obsidian folder?{% endblock %}
+{% block preheader %}3 quick steps to install Team Relay, share a folder, or reply directly if anything blocked you.{% endblock %}
+{% block header_link %}<a href="https://community.obsidian.md/plugins/team-relay-sync" style="color:#C4B5FD;text-decoration:none;font-weight:600;">Obsidian Plugin &rarr;</a>{% endblock %}
+{% block content %}
+<h1 style="margin:0 0 12px;font-size:21px;line-height:1.3;color:#111827;">Ready to share your first Obsidian folder?</h1>
+  <p style="margin:0 0 16px;color:#374151;">
+    Hi {{ name }}, welcome to <strong>Team Relay</strong>! We noticed you signed up yesterday but haven&rsquo;t connected your first shared folder yet. Most teams get up and running in under 2 minutes:
+  </p>
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:0 0 20px;background:#F5F0FE;border:1px solid #DDD6FE;border-radius:10px;">
+    <tr>
+      <td style="padding:18px 20px;font-size:14px;line-height:1.8;color:#1F2937;">
+        <strong style="color:#7C3AED;">1. Install the plugin</strong> &mdash; Obsidian Settings &rarr; Community plugins &rarr; search <em>Team Relay</em>.<br>
+        <strong style="color:#7C3AED;">2. Sign in</strong> &mdash; connect to your relay server in one click.<br>
+        <strong style="color:#7C3AED;">3. Share a folder</strong> &mdash; right-click any vault folder &rarr; <em>Share via Team Relay</em>.
+      </td>
+    </tr>
+  </table>
+  <table role="presentation" class="cta-table" cellpadding="0" cellspacing="0" border="0" style="margin:24px 0;"><tr><td style="border-radius:8px;background-color:#7C3AED;"><a class="cta-btn" href="https://entire.vc/team-relay/#howitworks" target="_blank" rel="noopener noreferrer" style="display:inline-block;padding:12px 24px;font-size:15px;font-weight:600;color:#FFFFFF;text-decoration:none;border-radius:8px;">Open 2-minute Quickstart &rarr;</a></td></tr></table>
+  <p style="margin:0;font-size:14px;color:#4B5563;">
+    Stuck on plugin setup or server URL? <strong>Just reply to this email</strong> &mdash; we read every message and will help you get your first folder live.
+  </p>
+{% endblock %}
+{% block footer_note %}Need live help? Reply to this email or join our community on <a href="https://t.me/entire_vc" style="color:#7C3AED;text-decoration:none;font-weight:600;">Telegram</a>. Open-source plugin on <a href="https://github.com/entire-vc/evc-team-relay-obsidian" style="color:#7C3AED;text-decoration:none;font-weight:600;">GitHub</a>.{% endblock %}
+{% block footer_detail %}<a href="https://{{ unsubscribe_url | hosted_link_target }}" style="color:#64748B;text-decoration:underline;">Unsubscribe from setup tips</a>{% endblock %}

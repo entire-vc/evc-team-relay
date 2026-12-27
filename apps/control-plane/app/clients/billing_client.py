@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 from collections.abc import Generator
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 import jwt
@@ -51,27 +52,33 @@ def _transport_error(e: httpx.TransportError) -> BillingServiceError:
     )
 
 
-def _parse_billing_error(e: httpx.HTTPStatusError) -> BillingServiceError:
+def _parse_billing_error(e: httpx.HTTPStatusError, *, log_body: bool = True) -> BillingServiceError:
     """Parse httpx error into BillingServiceError with clean messages."""
     try:
         body = e.response.json() if e.response.content else {}
     except Exception:
         body = {}
 
-    # Log raw response for debugging
-    logger.debug("Billing API error response (status=%s): %s", e.response.status_code, body)
+    if log_body:
+        logger.debug("Billing API error response (status=%s): %s", e.response.status_code, body)
 
-    # Support both {"error": {"code": ..., "message": ...}} and FastAPI {"detail": ...} formats
-    err = body.get("error", {})
+    # FastAPI HTTPException wraps Billing's error envelope under "detail".
+    if not isinstance(body, dict):
+        body = {}
+    detail = body.get("detail")
+    err = body.get("error")
+    if not isinstance(err, dict) and isinstance(detail, dict):
+        err = detail.get("error")
+    if not isinstance(err, dict):
+        err = {}
     code = err.get("code", "UNKNOWN")
 
     # Try multiple message sources: error.message, detail string, detail[0].msg
     message = err.get("message")
     if not message:
-        detail = body.get("detail")
         if isinstance(detail, str):
             message = detail
-        elif isinstance(detail, list) and detail:
+        elif isinstance(detail, list) and detail and isinstance(detail[0], dict):
             # FastAPI validation error format: [{"msg": "...", "loc": [...]}]
             message = detail[0].get("msg", "")
 
@@ -186,6 +193,47 @@ class BillingClient:
         except httpx.TransportError as e:
             raise _transport_error(e) from e
 
+    async def get_subscription(self, subscription_id: str) -> dict[str, Any]:
+        """Read subscription details using this client's Billing scope."""
+        try:
+            response = await self._client.get(
+                f"/subscriptions/{quote(subscription_id, safe='')}", timeout=5.0
+            )
+            response.raise_for_status()
+            return response.json()
+        except httpx.HTTPStatusError as e:
+            raise _parse_billing_error(e, log_body=False) from e
+        except httpx.TransportError as e:
+            raise _transport_error(e) from e
+
+    async def request_b2b(
+        self,
+        method: str,
+        resource: str,
+        *,
+        user_id: str,
+        params: dict[str, str | int] | None = None,
+        payload: dict[str, Any] | None = None,
+        idempotency_key: str | None = None,
+    ) -> httpx.Response:
+        """Call an account B2B endpoint with the server-resolved billing identity."""
+        headers = {"X-Billing-User-Id": user_id}
+        if idempotency_key is not None:
+            headers["Idempotency-Key"] = idempotency_key
+        # The B2B contract is mounted at the origin, outside the legacy /api/v1 prefix.
+        url = self._client.base_url.copy_with(path=f"/v1/b2b/{resource}", query=None)
+        try:
+            response = await self._client.request(
+                method, url, headers=headers, params=params, json=payload
+            )
+            response.raise_for_status()
+            return response
+        except httpx.HTTPStatusError as e:
+            # Billing errors can contain buyers' invoice details.
+            raise _parse_billing_error(e, log_body=False) from e
+        except httpx.TransportError as e:
+            raise _transport_error(e) from e
+
     async def create_subscription(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Create a subscription/checkout session for a user.
 
@@ -201,7 +249,7 @@ class BillingClient:
             resp.raise_for_status()
             return resp.json()
         except httpx.HTTPStatusError as e:
-            raise _parse_billing_error(e) from e
+            raise _parse_billing_error(e, log_body=False) from e
 
     async def change_plan(
         self,
@@ -242,8 +290,11 @@ class BillingClient:
         Returns:
             Dict with status and message
         """
+        params = {"immediate": "false"} if self._service_id == "relay-ru" else None
         try:
-            resp = await self._client.post(f"/subscriptions/{subscription_id}/cancel")
+            resp = await self._client.post(
+                f"/subscriptions/{subscription_id}/cancel", params=params
+            )
             resp.raise_for_status()
             return resp.json()
         except httpx.HTTPStatusError as e:

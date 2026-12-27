@@ -1,4 +1,4 @@
-"""Tests for TR-04 (#ac65cfe5): EMAIL_ENABLED=false must not fabricate SENT.
+"""EMAIL_ENABLED=false must not fabricate SENT.
 
 Before this fix, a disabled transport made two independent false claims:
 - `EmailService.send_email()` (the inline path used by password-reset /
@@ -13,9 +13,13 @@ Before this fix, a disabled transport made two independent false claims:
 
 from __future__ import annotations
 
+import logging
+from unittest.mock import patch
+
 import pytest
 from sqlalchemy.orm import Session
 
+from app.core.config import Settings
 from app.db.models import EmailQueue, EmailStatus
 from app.services import email_service
 
@@ -42,15 +46,28 @@ def make_email(
 
 class TestSendEmailDisabledReturnsFalse:
     @pytest.mark.asyncio
-    async def test_disabled_transport_returns_false_not_true(self):
-        svc = email_service.EmailService()
-        svc.email_enabled = False
+    async def test_disabled_password_reset_logs_only_delivery_metadata(self, monkeypatch, caplog):
+        monkeypatch.setenv("EMAIL_ENABLED", "false")
+        monkeypatch.setenv("SMTP_HOST", "smtp.example.com")
+        svc = email_service.EmailService(Settings())
+        recipient = "reset-recipient@example.com"
+        marker = "synthetic-reset-marker"
+        caplog.set_level(logging.INFO, logger=email_service.__name__)
 
-        result = await svc.send_email(
-            "someone@example.com", "Subject", "body", email_type="password_reset"
-        )
+        # mock: external boundary — detect any attempt to open an SMTP connection
+        with patch("smtplib.SMTP") as smtp:
+            result = await svc.send_password_reset(recipient, f"https://relay.test/reset/{marker}")
 
         assert result is False
+        smtp.assert_not_called()
+        records = [record for record in caplog.records if record.name == email_service.__name__]
+        for record in records:
+            assert marker not in repr(vars(record))
+            assert recipient not in repr(vars(record))
+            assert {"to", "subject", "body", "body_preview"}.isdisjoint(vars(record))
+        events = [record for record in records if record.getMessage() == "Email delivery disabled"]
+        assert len(events) == 1
+        assert events[0].email_enabled is False
 
     @pytest.mark.asyncio
     async def test_enabled_but_unconfigured_smtp_also_returns_false(self):
@@ -71,10 +88,13 @@ class TestSendEmailDisabledReturnsFalse:
 
 class TestProcessQueuedEmailDisabledDoesNotFakeSent:
     @pytest.mark.asyncio
-    async def test_disabled_transport_leaves_row_pending_not_sent(self, db_session: Session):
+    async def test_disabled_transport_leaves_row_pending_not_sent(
+        self, db_session: Session, caplog
+    ):
         svc = email_service.EmailService()
         svc.email_enabled = False
         email = make_email(db_session, status=EmailStatus.SENDING, attempt_count=0)
+        caplog.set_level(logging.INFO, logger=email_service.__name__)
 
         result = await svc.process_queued_email(db_session, email)
 
@@ -82,6 +102,16 @@ class TestProcessQueuedEmailDisabledDoesNotFakeSent:
         assert email.status == EmailStatus.PENDING
         assert email.sent_at is None
         assert email.claimed_at is None
+        events = [
+            record
+            for record in caplog.records
+            if record.name == email_service.__name__
+            and record.getMessage() == "Email delivery disabled"
+        ]
+        assert len(events) == 1
+        assert {"to", "subject", "body", "body_preview"}.isdisjoint(vars(events[0]))
+        assert events[0].email_enabled is False
+        assert events[0].email_id == str(email.id)
 
     @pytest.mark.asyncio
     async def test_disabled_transport_does_not_consume_retry_budget(self, db_session: Session):

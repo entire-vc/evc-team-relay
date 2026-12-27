@@ -18,7 +18,7 @@ services:
       - 8080:8080 # relay-server
 
   relay-server:
-    image: ghcr.io/entire-vc/evc-relay-server:latest
+    image: ghcr.io/entire-vc/evc-team-relay/relay-server:1.13.11@sha256:14776659274422f5318a52fc75c5ba35a090d48989fea052810a0e7a23ac7d6b
     container_name: relay-server
     network_mode: 'service:tailscale'
     environment:

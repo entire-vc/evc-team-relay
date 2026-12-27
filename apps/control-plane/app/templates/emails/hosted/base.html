@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="{{ locale }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="x-apple-disable-message-reformatting">
+  <title>{% block title %}{{ server_name }}{% endblock %}</title>
+  <style>
+    .highlight { background: #F5F0FE; border: 1px solid #DDD6FE; border-radius: 8px; padding: 16px 20px; }
+    .warning { background: #FFFBEB; border: 1px solid #FDE68A; border-left: 4px solid #D97706; border-radius: 8px; padding: 14px 18px; }
+    .button { display: inline-block; padding: 12px 24px; border-radius: 8px; background: #7C3AED; color: #FFFFFF; text-decoration: none; font-weight: 600; }
+    @media only screen and (max-width: 620px) {
+      .email-shell { width: 100% !important; }
+      .email-pad { padding: 24px 20px !important; }
+      .email-head-pad { padding: 18px 20px !important; }
+      .email-foot-pad { padding: 20px !important; }
+      .cta-table { width: 100% !important; }
+      .cta-btn { display: block !important; text-align: center !important; }
+    }
+  </style>
+</head>
+<body style="margin:0;padding:0;background-color:#F4F5F7;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#111827;-webkit-font-smoothing:antialiased;">
+  <div style="display:none;max-height:0;overflow:hidden;mso-hide:all;font-size:1px;line-height:1px;color:#F4F5F7;">
+    {% block preheader %}{{ self.title() }}{% endblock %}&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;
+  </div>
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color:#F4F5F7;">
+    <tr>
+      <td align="center" style="padding:24px 12px 36px;">
+        <table role="presentation" class="email-shell" width="600" cellpadding="0" cellspacing="0" border="0" style="width:600px;max-width:600px;background-color:#FFFFFF;border-radius:12px;overflow:hidden;border:1px solid #E5E7EB;">
+          <tr>
+            <td class="email-head-pad" style="background-color:#0D1117;padding:18px 32px;border-bottom:3px solid #7C3AED;">
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+                <tr>
+                  <td style="vertical-align:middle;">
+                    <table role="presentation" cellpadding="0" cellspacing="0" border="0">
+                      <tr>
+                        <td style="vertical-align:middle;padding-right:12px;">
+                          {% if locale == "ru" %}
+                          <img src="{{ logo_url }}" alt="Team Relay" width="34" height="34" style="display:block;width:34px;height:34px;border-radius:6px;border:0;">
+                          {% else %}
+                          <img src="{{ logo_url }}" alt="Team Relay" width="43" height="31" style="display:block;width:43px;height:31px;border-radius:0;border:0;">
+                          {% endif %}
+                        </td>
+                        <td style="vertical-align:middle;">
+                          <div style="font-size:16px;font-weight:700;line-height:1.15;color:#FFFFFF;letter-spacing:-0.015em;margin:0;">Team Relay</div>
+                          {% if locale == "ru" %}<div style="font-size:11px;line-height:1.2;color:#9AA4B2;margin-top:2px;">Общие папки Obsidian для команды и AI-агентов</div>{% else %}<div style="font-size:11px;line-height:1.2;color:#9AA4B2;margin-top:2px;">Shared Obsidian vaults for teams &amp; AI agents</div>{% endif %}
+                        </td>
+                      </tr>
+                    </table>
+                  </td>
+                  <td align="right" style="vertical-align:middle;font-size:12px;color:#9AA4B2;">
+                    {% block header_link %}{% endblock %}
+                  </td>
+                </tr>
+              </table>
+            </td>
+          </tr>
+          <tr>
+            <td class="email-pad" style="padding:32px;font-size:15px;line-height:1.65;color:#1F2937;overflow-wrap:anywhere;">
+
+  {% block content %}{% endblock %}
+
+            </td>
+          </tr>
+          <tr>
+            <td class="email-foot-pad" style="background-color:#F8FAFC;padding:24px 32px;border-top:1px solid #E5E7EB;">
+              <div style="font-size:13px;line-height:1.5;color:#475569;margin-bottom:14px;">
+                {% block footer_note %}{% if locale == "ru" %}<a href="mailto:to@teamrelay.ru">to@teamrelay.ru</a>{% else %}<a href="mailto:support@entire.vc">support@entire.vc</a>{% endif %}{% endblock %}
+              </div>
+              <div style="margin-bottom:14px;">
+                {% if locale == "ru" %}
+                  <table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin:0;"><tr><td style="padding:0 4px 4px 0;"><a href="https://t.me/prototypes_ventures" target="_blank" rel="noopener noreferrer" style="display:inline-block;padding:5px 10px;border:1px solid #E2E8F0;border-radius:6px;font-size:12px;font-weight:600;color:#475569;text-decoration:none;background:#FFFFFF;">Telegram</a></td><td style="padding:0 4px 4px 0;"><a href="https://www.facebook.com/prototypes.ventures" target="_blank" rel="noopener noreferrer" style="display:inline-block;padding:5px 10px;border:1px solid #E2E8F0;border-radius:6px;font-size:12px;font-weight:600;color:#475569;text-decoration:none;background:#FFFFFF;">Facebook</a></td><td style="padding:0 4px 4px 0;"><a href="https://dzen.ru/prototypes" target="_blank" rel="noopener noreferrer" style="display:inline-block;padding:5px 10px;border:1px solid #E2E8F0;border-radius:6px;font-size:12px;font-weight:600;color:#475569;text-decoration:none;background:#FFFFFF;">Дзен</a></td><td style="padding:0 4px 4px 0;"><a href="https://vk.ru/prototypesventures" target="_blank" rel="noopener noreferrer" style="display:inline-block;padding:5px 10px;border:1px solid #E2E8F0;border-radius:6px;font-size:12px;font-weight:600;color:#475569;text-decoration:none;background:#FFFFFF;">VK</a></td></tr></table>
+                  {% else %}
+                  <table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin:0;"><tr><td style="padding:0 4px 4px 0;"><a href="https://t.me/entire_vc" target="_blank" rel="noopener noreferrer" style="display:inline-block;padding:5px 10px;border:1px solid #E2E8F0;border-radius:6px;font-size:12px;font-weight:600;color:#475569;text-decoration:none;background:#FFFFFF;">Telegram</a></td><td style="padding:0 4px 4px 0;"><a href="https://x.com/entire_vc" target="_blank" rel="noopener noreferrer" style="display:inline-block;padding:5px 10px;border:1px solid #E2E8F0;border-radius:6px;font-size:12px;font-weight:600;color:#475569;text-decoration:none;background:#FFFFFF;">X</a></td><td style="padding:0 4px 4px 0;"><a href="https://linkedin.com/company/venture-crew/" target="_blank" rel="noopener noreferrer" style="display:inline-block;padding:5px 10px;border:1px solid #E2E8F0;border-radius:6px;font-size:12px;font-weight:600;color:#475569;text-decoration:none;background:#FFFFFF;">LinkedIn</a></td><td style="padding:0 4px 4px 0;"><a href="https://github.com/entire-vc" target="_blank" rel="noopener noreferrer" style="display:inline-block;padding:5px 10px;border:1px solid #E2E8F0;border-radius:6px;font-size:12px;font-weight:600;color:#475569;text-decoration:none;background:#FFFFFF;">GitHub</a></td></tr></table>
+                  {% endif %}
+              </div>
+              <div style="font-size:12px;line-height:1.5;color:#64748B;margin-bottom:6px;">
+                {% if locale == "ru" %}Team Relay by Prototypes · https://teamrelay.ru{% else %}Team Relay by Entire VC · https://entire.vc/team-relay/{% endif %}
+              </div>
+              <div style="font-size:12px;line-height:1.5;color:#64748B;">
+                {% block footer_detail %}{% endblock %}
+              </div>
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>

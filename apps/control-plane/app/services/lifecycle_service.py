@@ -19,9 +19,7 @@ import hashlib
 import hmac
 import uuid
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 
-from jinja2 import Environment, FileSystemLoader, select_autoescape
 from sqlalchemy import exists, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -36,7 +34,7 @@ from app.db.models import (
     User,
     UserEmailPreferences,
 )
-from app.services import argus_service
+from app.services import argus_service, email_i18n
 from app.services.email_service import (
     EMAIL_TYPE_LIFECYCLE_INACTIVE_AFTER_SHARE,
     EMAIL_TYPE_LIFECYCLE_NO_SHARE_24H,
@@ -47,16 +45,6 @@ from app.services.email_service import (
 logger = get_logger(__name__)
 
 LIFECYCLE_CAP = 2  # max total nudges per user across all triggers
-
-_TEMPLATE_DIR = Path(__file__).parent.parent / "templates" / "emails"
-
-
-def _jinja_env() -> Environment:
-    return Environment(
-        loader=FileSystemLoader(str(_TEMPLATE_DIR)),
-        autoescape=select_autoescape(["html"]),
-    )
-
 
 # ------------------------------------------------------------------
 # Unsubscribe token helpers (also used by the unsubscribe router)
@@ -133,16 +121,20 @@ def _queue_and_mark_sent(
     this write aren't atomic with each other. Caught here, not left to
     propagate, so one conflicting user doesn't abort the rest of the batch.
 
-    Returns False (email rolled back, nothing sent) if the trigger was
-    already claimed by someone else; True on success.
+    Returns True when an email is queued and False on suppression or a
+    conflicting trigger claim.
     """
-    email_svc.queue_email(db, to_email, subject, text_body, html_body, email_type, commit=False)
+    queued = email_svc.queue_email(
+        db, to_email, subject, text_body, html_body, email_type, commit=False
+    )
+    suppressed = queued is None
     db.add(
         LifecycleState(
             user_id=user_id,
             trigger_key=trigger_key,
-            state="sent",
-            sent_at=datetime.now(timezone.utc),
+            state="suppressed" if suppressed else "sent",
+            sent_at=None if suppressed else datetime.now(timezone.utc),
+            suppressed_reason="Test recipient" if suppressed else None,
         )
     )
     try:
@@ -154,7 +146,7 @@ def _queue_and_mark_sent(
             extra={"user_id": str(user_id), "trigger_key": trigger_key},
         )
         return False
-    return True
+    return not suppressed
 
 
 # ------------------------------------------------------------------
@@ -162,39 +154,18 @@ def _queue_and_mark_sent(
 # ------------------------------------------------------------------
 
 
-def _render_template(template_name: str, context: dict) -> tuple[str, str]:
-    """Render both html and txt variants. Returns (html, text)."""
-    env = _jinja_env()
-    html = env.get_template(f"{template_name}.html").render(**context)
-    text = env.get_template(f"{template_name}.txt").render(**context)
-    return html, text
-
-
-def _build_unsubscribe_url(user: User) -> str:
+def _template_context(user: User, email_svc: EmailService) -> dict:
     settings = get_settings()
     token = make_unsubscribe_token(user.id, settings.lifecycle_unsubscribe_secret)
-    base = (
-        str(settings.relay_public_url)
-        .rstrip("/")
-        .replace("wss://", "https://")
-        .replace("ws://", "http://")
+    unsubscribe_url = (
+        f"{email_svc.control_plane_url}/api/v1/public/unsubscribe/lifecycle"
+        f"?user={user.id}&token={token}"
     )
-    return f"{base}/api/v1/public/unsubscribe/lifecycle?user={user.id}&token={token}"
-
-
-def _template_context(user: User) -> dict:
-    settings = get_settings()
     return {
         "name": user.email.split("@")[0],
         "recipient_email": user.email,
-        "server_name": settings.server_name,
-        "base_url": (
-            str(settings.relay_public_url)
-            .rstrip("/")
-            .replace("wss://", "https://")
-            .replace("ws://", "http://")
-        ),
-        "unsubscribe_url": _build_unsubscribe_url(user),
+        "base_url": email_svc.relay_http_url.rstrip("/"),
+        "unsubscribe_url": unsubscribe_url,
     }
 
 
@@ -232,9 +203,15 @@ def process_t1_no_share_24h(db: Session, launch_cutoff: datetime) -> int:
         if argus_service.is_suppressed(user.email):
             continue
 
-        ctx = _template_context(user)
-        html, text = _render_template("lifecycle-no-share-24h", ctx)
-        subject = "Шара в Team Relay — нужна помощь с подключением?"
+        ctx = _template_context(user, email_svc)
+        html, text = email_svc.render_template("lifecycle-no-share-24h", ctx, db=db)
+        if not html or not text:
+            continue
+        subject = (
+            email_i18n.subject(email_svc.locale, EMAIL_TYPE_LIFECYCLE_NO_SHARE_24H)
+            if email_svc.hosted_locale
+            else "Шара в Team Relay — нужна помощь с подключением?"
+        )
 
         if _queue_and_mark_sent(
             db,
@@ -309,9 +286,15 @@ def process_t2_inactive_after_share(db: Session, launch_cutoff: datetime) -> int
         if argus_service.is_suppressed(user.email):
             continue
 
-        ctx = _template_context(user)
-        html, text = _render_template("lifecycle-inactive-after-share", ctx)
-        subject = "Как дела с шарой в Team Relay?"
+        ctx = _template_context(user, email_svc)
+        html, text = email_svc.render_template("lifecycle-inactive-after-share", ctx, db=db)
+        if not html or not text:
+            continue
+        subject = (
+            email_i18n.subject(email_svc.locale, EMAIL_TYPE_LIFECYCLE_INACTIVE_AFTER_SHARE)
+            if email_svc.hosted_locale
+            else "Как дела с шарой в Team Relay?"
+        )
 
         if _queue_and_mark_sent(
             db,

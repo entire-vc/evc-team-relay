@@ -1,0 +1,9 @@
+{% extends "base.html" %}
+{% block title %}Verify Your Email Address{% endblock %}
+{% block preheader %}Please verify your email address.{% endblock %}
+{% block content %}
+<h1>{{ self.title() }}</h1>
+<p>Please verify your email address.</p>
+<p><a class="button" href="https://{{ verification_url | hosted_link_target }}">Verify email address</a></p>
+<p>If you didn’t create an account, you can safely ignore this email.</p>
+{% endblock %}

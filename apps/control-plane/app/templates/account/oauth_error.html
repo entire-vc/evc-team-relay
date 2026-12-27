@@ -1,0 +1,23 @@
+{% if oauth_error == 'oauth_account_conflict' %}
+<p class="account-message is-error" role="alert">
+  {% if is_ru %}
+  Учётная запись с этим email уже существует с другим способом входа.
+  Напишите на <a href="mailto:to@teamrelay.ru">to@teamrelay.ru</a>, чтобы привязать вход.
+  {% else %}
+  An account with this email already exists with a different sign-in method.
+  Contact <a href="mailto:support@entire.vc">support@entire.vc</a> for help.
+  {% endif %}
+</p>
+{% elif oauth_error == 'oauth_owner_not_allowed' %}
+<p class="account-message is-error" role="alert">
+  {% if is_ru %}
+  Вы вошли под служебной учётной записью админки Casdoor. Откройте личный кабинет в отдельном окне или профиле браузера без админки Casdoor и войдите клиентской учётной записью.
+  {% else %}
+  You are signed in with a Casdoor admin account. Open the account portal in a separate browser window or profile without the Casdoor admin session.
+  {% endif %}
+</p>
+{% elif oauth_error in ('oauth_sign_in_failed', 'oauth_failed', 'access_denied', 'state_invalid') %}
+<p class="account-message is-error" role="alert">
+  {{ 'Не удалось войти. Попробуйте ещё раз.' if is_ru else 'Could not sign in. Please try again.' }}
+</p>
+{% endif %}

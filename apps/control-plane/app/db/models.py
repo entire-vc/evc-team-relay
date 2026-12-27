@@ -26,6 +26,15 @@ class Base(DeclarativeBase):  # type: ignore[too-many-ancestors]
     pass
 
 
+class ContactSubmission(Base):
+    __tablename__ = "contact_submissions"
+
+    request_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), unique=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    payload: Mapped[dict] = mapped_column(JSON().with_variant(JSONB(), "postgresql"))
+
+
 class ShareKind(str, Enum):
     DOC = "doc"
     FOLDER = "folder"
@@ -848,6 +857,11 @@ class BillingWebhookEvent(Base):
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     event_id: Mapped[str] = mapped_column(String(255), unique=True, nullable=False, index=True)
     event_type: Mapped[str] = mapped_column(String(100), nullable=False)
+    b2b_application: Mapped[dict[str, str] | None] = mapped_column(JSON, nullable=True)
+    renewal_notice_queued: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    # Keep the association and acknowledgement when email retention deletes the message.
+    renewal_notice_email_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    renewal_notice_sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     processed_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         server_default=func.now(),

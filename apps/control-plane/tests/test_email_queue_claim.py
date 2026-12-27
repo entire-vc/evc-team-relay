@@ -149,7 +149,7 @@ class TestProcessQueuedEmailReleasesClaim:
     async def test_disabled_transport_clears_claim_without_marking_sent(
         self, db_session: Session, email_service: EmailService
     ):
-        """TR-04 (#ac65cfe5): a disabled transport used to take this exact
+        """A disabled transport used to take this exact
         branch and fabricate SENT — the row released its claim but the DB
         recorded a delivery that never happened. Disabled now releases the
         claim back to PENDING instead, so the row is retried for real once

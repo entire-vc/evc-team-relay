@@ -9,6 +9,7 @@ from typing import Callable
 from fastapi import Request, Response
 from starlette.middleware.base import BaseHTTPMiddleware
 
+from app.api.routers.contact import PATH as CONTACT_PATH
 from app.core.http import get_client_ip
 from app.core.logging import clear_request_context, get_logger, set_request_context
 
@@ -33,6 +34,9 @@ class RequestLoggingMiddleware(BaseHTTPMiddleware):
     QUIET_PATHS = {"/health", "/health/live", "/health/ready", "/metrics"}
 
     async def dispatch(self, request: Request, call_next: Callable) -> Response:
+        if request.url.path == CONTACT_PATH:
+            return await call_next(request)
+
         # Generate unique request ID
         request_id = str(uuid.uuid4())
         request.state.request_id = request_id
