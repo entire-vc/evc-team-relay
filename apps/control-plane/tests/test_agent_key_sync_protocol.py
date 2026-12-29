@@ -1058,3 +1058,65 @@ class TestAgentKeyFileToken:
         assert upload_url.startswith(
             f"http://localhost:8000/shares/{share.id}/files/attachments/photo.png/content?token="
         )
+
+
+class TestCreateOverNavPlaceholder:
+    """A nav-only entry must not block If-None-Match: *.
+
+    PATCH /shares/{id} with web_folder_items writes {path, name, type} entries
+    with no body and no hash. files-index hides them, so a client can only
+    answer with a create, and that create used to be refused forever.
+    """
+
+    PATH = "notes/a.md"
+
+    def _create(self, client, share, raw_key):
+        return client.put(
+            f"/v1/shares/{share.id}/sync-write",
+            params={"path": self.PATH},
+            content=b"hello",
+            headers=key_headers(raw_key, **{"Content-Type": "text/markdown", "If-None-Match": "*"}),
+        )
+
+    def test_create_fills_placeholder_in_place(
+        self, client: TestClient, db_session: Session, test_user, minio
+    ):
+        placeholder = {"path": self.PATH, "name": "a.md", "type": "doc"}
+        share = make_folder_share(db_session, test_user, folder_items=[placeholder])
+        raw_key = make_agent_key(db_session, share, "read,write")
+        index_url = f"/v1/shares/{share.id}/files-index"
+        assert client.get(index_url, headers=key_headers(raw_key)).json() == []
+
+        resp = self._create(client, share, raw_key)
+
+        assert resp.status_code == 200, resp.text
+        index = client.get(index_url, headers=key_headers(raw_key)).json()
+        assert [(i["path"], i["sha256"]) for i in index] == [
+            (self.PATH, hashlib.sha256(b"hello").hexdigest())
+        ]
+        db_session.refresh(share)
+        assert len(share.web_folder_items) == 1
+        # The entry is a real version now, so a second create is refused again.
+        assert self._create(client, share, raw_key).status_code == 412
+
+    @pytest.mark.parametrize(
+        "extra",
+        [
+            {"type": "folder"},
+            {"content": "published text"},
+            {"storage_key": "web-assets/x/notes/a.md"},
+            {"source": "mesh-artifact"},
+            {"sha256": "0" * 64},
+        ],
+    )
+    def test_create_still_refused_when_entry_holds_something(
+        self, client: TestClient, db_session: Session, test_user, minio, extra
+    ):
+        item = {"path": self.PATH, "name": "a.md", "type": "doc", **extra}
+        share = make_folder_share(db_session, test_user, folder_items=[item])
+        raw_key = make_agent_key(db_session, share, "read,write")
+
+        assert self._create(client, share, raw_key).status_code == 412
+        minio.put_object.assert_not_called()
+        db_session.refresh(share)
+        assert share.web_folder_items == [item]
