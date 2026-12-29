@@ -402,6 +402,18 @@ def _parse_etag_value(raw: str) -> str:
     return value.strip().lower()
 
 
+def _is_nav_placeholder(item: dict[str, Any]) -> bool:
+    """Whether an index entry only names a path and holds no document version.
+
+    PATCH /shares/{id} with `web_folder_items` writes such {path, name, type}
+    entries for the web navigation. files-index leaves them out, so a sync
+    client has no hash to send and can only create the document.
+    """
+    return item.get("type") != "folder" and not any(
+        item.get(key) for key in ("source", "sha256", "storage_key", "content")
+    )
+
+
 def _require_sync_precondition(
     if_match: str | None,
     if_none_match: str | None,
@@ -420,7 +432,8 @@ def _require_sync_precondition(
 
     - ``If-Match: <sha256>``  — the item must exist and its stored sha256 must
       be one of the supplied tags.
-    - ``If-None-Match: *``    — the item must NOT exist (create-only).
+    - ``If-None-Match: *``    — the item must NOT exist (create-only). A nav-only
+      placeholder has no version to lose and counts as not existing.
     - ``If-Match: *`` is rejected: RFC-wise it only asserts existence, which is
       precisely the blind overwrite this endpoint refuses to perform.
     """
@@ -436,7 +449,7 @@ def _require_sync_precondition(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="If-None-Match is only supported as '*' (create-only)",
             )
-        if current is not None:
+        if current is not None and not _is_nav_placeholder(current):
             raise HTTPException(
                 status_code=status.HTTP_412_PRECONDITION_FAILED,
                 detail=f"File already exists: {path}",
