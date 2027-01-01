@@ -60,7 +60,7 @@ class TestUpsertSubscriberCaseNormalization:
     @pytest.mark.asyncio
     async def test_post_payload_uses_lowercased_email(self):
         client = AsyncMock()
-        client.post = AsyncMock(return_value=_make_response(200))
+        client.post = AsyncMock(return_value=_make_response(200, {"data": {"lists": [{"id": 8}]}}))
         service = _make_service(client)
 
         await service.upsert_subscriber(
@@ -88,12 +88,18 @@ class TestUpsertSubscriberCaseNormalization:
                 200,
                 {
                     "data": {
-                        "results": [{"id": 42, "lists": [], "attribs": {}, "status": "enabled"}]
+                        "results": [
+                            {
+                                "id": 42,
+                                "lists": [{"id": 8, "subscription_status": "confirmed"}],
+                                "attribs": {},
+                                "status": "enabled",
+                            }
+                        ]
                     }
                 },
             )
         )
-        client.put = AsyncMock(return_value=_make_response(200))
         service = _make_service(client)
 
         result = await service.upsert_subscriber(
@@ -108,9 +114,7 @@ class TestUpsertSubscriberCaseNormalization:
         assert result is True
         lookup_query = client.get.call_args.kwargs["params"]["query"]
         assert lookup_query == "subscribers.email = 'mixedcase.user@example.com'"
-        # PUT also carries the normalized email through.
-        put_payload = client.put.call_args.kwargs["json"]
-        assert put_payload["email"] == "mixedcase.user@example.com"
+        client.put.assert_not_awaited()
 
 
 class TestUpdateExistingLookupEscaping:
@@ -121,14 +125,15 @@ class TestUpdateExistingLookupEscaping:
         client.get = AsyncMock(return_value=_make_response(200, {"data": {"results": []}}))
         service = _make_service(client)
 
-        await service.upsert_subscriber(
-            email="o'brien@x.com",
-            name="O'Brien",
-            casdoor=False,
-            registered_at=datetime.now(timezone.utc),
-            has_share=False,
-            lifecycle_emails_on=True,
-        )
+        with pytest.raises(RuntimeError, match="subscriber lookup was empty"):
+            await service.upsert_subscriber(
+                email="o'brien@x.com",
+                name="O'Brien",
+                casdoor=False,
+                registered_at=datetime.now(timezone.utc),
+                has_share=False,
+                lifecycle_emails_on=True,
+            )
 
         lookup_query = client.get.call_args.kwargs["params"]["query"]
         # Escaped: the literal stays syntactically closed. Pre-fix this was
@@ -136,6 +141,96 @@ class TestUpdateExistingLookupEscaping:
         # out of the string literal mid-fragment.
         assert lookup_query == "subscribers.email = 'o''brien@x.com'"
         assert "= 'o'brien" not in lookup_query
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("final_status", ["confirmed", "unsubscribed"])
+async def test_add_existing_contact_preserves_other_lists_and_concurrent_opt_out(final_status):
+    client = AsyncMock()
+    subscriber = {
+        "id": 42,
+        "name": "Old name",
+        "status": "enabled",
+        "lists": [{"id": 3, "subscription_status": "unconfirmed"}],
+        "attribs": {"other_product": True},
+    }
+    client.post.return_value = _make_response(409)
+    after = {
+        **subscriber,
+        "lists": [
+            *subscriber["lists"],
+            {
+                "id": 8,
+                "subscription_status": final_status,
+            },
+        ],
+    }
+    client.get.side_effect = [
+        _make_response(200, {"data": {"results": [subscriber]}}),
+        _make_response(200, {"data": {"results": [after]}}),
+    ]
+    client.put.return_value = _make_response(200, {"data": True})
+    service = _make_service(client)
+
+    synced = await service.upsert_subscriber(
+        email="subscriber@example.com",
+        name="New name",
+        casdoor=False,
+        registered_at=datetime.now(timezone.utc),
+        has_share=False,
+        lifecycle_emails_on=True,
+    )
+
+    assert synced is (final_status == "confirmed")
+    client.put.assert_awaited_once_with(
+        "/api/subscribers/query/lists",
+        json={
+            "query": "subscribers.id = 42 AND subscribers.status = 'enabled'",
+            "action": "add",
+            "target_list_ids": [8],
+            "status": "confirmed",
+        },
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["disabled", "blocklisted"])
+async def test_global_opt_out_skips_updates(status):
+    client = AsyncMock()
+    client.post.return_value = _make_response(409)
+    client.get.return_value = _make_response(
+        200, {"data": {"results": [{"id": 42, "lists": [], "status": status}]}}
+    )
+    service = _make_service(client)
+
+    synced = await service.upsert_subscriber(
+        email="subscriber@example.com",
+        name="Subscriber",
+        casdoor=False,
+        registered_at=datetime.now(timezone.utc),
+        has_share=False,
+        lifecycle_emails_on=True,
+    )
+
+    assert synced is False
+    client.put.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_200_without_target_list_is_retryable():
+    client = AsyncMock()
+    client.post.return_value = _make_response(200, {"data": {"lists": []}})
+    service = _make_service(client)
+
+    with pytest.raises(RuntimeError, match="target list membership"):
+        await service.upsert_subscriber(
+            email="subscriber@example.com",
+            name="Subscriber",
+            casdoor=False,
+            registered_at=datetime.now(timezone.utc),
+            has_share=False,
+            lifecycle_emails_on=True,
+        )
 
 
 def _make_row(email: str, registered_at: datetime):

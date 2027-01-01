@@ -105,7 +105,7 @@ async def test_listmonk_sync_excludes_test_addresses(recipient):
 
     def handle(request):
         requests.append(request)
-        return httpx.Response(200)
+        return httpx.Response(200, json={"data": {"lists": [{"id": 8}]}})
 
     service = ListmonkService()
     async with httpx.AsyncClient(

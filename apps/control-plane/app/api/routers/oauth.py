@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import uuid
 from urllib.parse import quote, unquote
 
 import httpx
@@ -20,7 +21,13 @@ from app.core.metrics import OAUTH_LOGINS_TOTAL
 from app.db import models
 from app.db.session import get_db
 from app.schemas import oauth as oauth_schema
-from app.services import audit_service, oauth_link_service, oauth_service, session_service
+from app.services import (
+    audit_service,
+    invite_service,
+    oauth_link_service,
+    oauth_service,
+    session_service,
+)
 from app.services.notification_service import get_notification_service
 from app.utils.url import (
     ACCOUNT_OAUTH_HEADERS,
@@ -56,6 +63,23 @@ def _account_oauth_destination(base_url: str, return_url: str | None) -> str | N
     return None
 
 
+def _signup_invite_id(
+    db: Session, base_url: str, return_url: str | None, email: str
+) -> uuid.UUID | None:
+    prefix = f"{base_url}/invite/"
+    if not return_url or not return_url.startswith(prefix) or not return_url.endswith("/page"):
+        return None
+    token = unquote(return_url[len(prefix) : -len("/page")])
+    if return_url != f"{prefix}{quote(token, safe='')}/page":
+        return None
+    invite = invite_service.get_invite_by_token(db, token)
+    if invite is None or not invite_service.validate_invite(invite)[0]:
+        return None
+    if invite.email and invite.email.strip().lower() != email.strip().lower():
+        return None
+    return invite.id
+
+
 @router.get("/providers", response_model=list[oauth_schema.OAuthProviderInfo])
 def list_providers(db: Session = Depends(get_db)) -> list[oauth_schema.OAuthProviderInfo]:
     """List available OAuth providers for login UI.
@@ -89,6 +113,9 @@ def authorize(
     request: Request,
     db: Session = Depends(get_db),
     return_url: str | None = None,
+    utm_campaign: str | None = None,
+    utm_source: str | None = None,
+    utm_medium: str | None = None,
 ):
     """Initiate OAuth flow.
 
@@ -122,9 +149,13 @@ def authorize(
 
     # Generate authorize URL with PKCE (includes return_url in state if provided)
     authorize_url, state_token = oauth_service.generate_authorize_url(
+        db,
         provider_obj,
         redirect_uri,
         return_url=return_url,
+        utm_campaign=utm_campaign,
+        utm_source=utm_source,
+        utm_medium=utm_medium,
     )
 
     # Check if client wants JSON response
@@ -141,7 +172,13 @@ def authorize(
 
 @router.get("/{provider}/login", include_in_schema=False)
 def account_login(
-    provider: str, request: Request, next: str | None = None, db: Session = Depends(get_db)
+    provider: str,
+    request: Request,
+    next: str | None = None,
+    db: Session = Depends(get_db),
+    utm_campaign: str | None = None,
+    utm_source: str | None = None,
+    utm_medium: str | None = None,
 ):
     """Start browser OAuth with a server-selected callback and local account destination."""
     next_path = sanitize_account_return_path(next) or "/account/"
@@ -161,7 +198,13 @@ def account_login(
     base_url = get_base_url(request)
     callback_url = f"{base_url}/v1/auth/oauth/{quote(provider_obj.name, safe='')}/callback"
     authorize_url, _ = oauth_service.generate_authorize_url(
-        provider_obj, callback_url, return_url=build_connect_oauth_return_url(base_url, next_path)
+        db,
+        provider_obj,
+        callback_url,
+        return_url=build_connect_oauth_return_url(base_url, next_path),
+        utm_campaign=utm_campaign,
+        utm_source=utm_source,
+        utm_medium=utm_medium,
     )
     return RedirectResponse(
         authorize_url, status_code=status.HTTP_302_FOUND, headers=ACCOUNT_OAUTH_HEADERS
@@ -208,7 +251,7 @@ async def callback(
         )
 
     try:
-        state_data = oauth_service.decode_state(state)
+        state_data = oauth_service.consume_sign_in_state(db, provider, state)
     except HTTPException:
         if code is not None:
             raise
@@ -378,6 +421,12 @@ async def _complete_sign_in(
                 picture_url=userinfo.picture,
                 groups=userinfo.groups,
                 email_verified=userinfo.email_verified,
+                utm_campaign=state_data.utm_campaign,
+                utm_source=state_data.utm_source,
+                utm_medium=state_data.utm_medium,
+                signup_invite_id=_signup_invite_id(
+                    db, get_base_url(request), state_data.return_url, userinfo.email
+                ),
             )
 
             # Log user creation

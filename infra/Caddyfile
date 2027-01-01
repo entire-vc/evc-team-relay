@@ -286,6 +286,12 @@ cp.{$DOMAIN_BASE} {
   import no_framing
   import access_log_redacted
 
+  @teamrelay_ai {
+    host teamrelay.ru
+    path_regexp ^/ai/?$
+  }
+  redir @teamrelay_ai /agents/ 301
+
   # /migrate/ was removed from the site; send old links to the home page.
   redir /migrate / 301
   redir /migrate/* / 301

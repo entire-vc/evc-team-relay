@@ -303,7 +303,7 @@
 	.sidebar {
 		width: 250px;
 		height: 100vh;
-		background-color: var(--sidebar-background);
+		background-color: hsl(var(--sidebar-background));
 		border-right: 1px solid var(--border);
 		box-shadow: 1px 0 3px rgba(0, 0, 0, 0.05);
 		display: flex;

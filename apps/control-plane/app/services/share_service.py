@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import re
 import uuid
+from collections.abc import Callable
 from datetime import timezone
 
 from fastapi import HTTPException, status
@@ -14,7 +15,7 @@ from app.core.config import get_settings
 from app.core.logging import get_logger
 from app.db import models
 from app.schemas import share as share_schema
-from app.services import audit_service
+from app.services import audit_service, posthog_service, usage_service
 from app.utils import slug as slug_utils
 
 logger = get_logger(__name__)
@@ -231,11 +232,10 @@ def create_share(
         web_sync_mode=payload.web_sync_mode,
     )
     db.add(share)
-    db.commit()
-    db.refresh(share)
+    db.flush()
 
     # Log share creation
-    audit_service.log_action(
+    audit = audit_service.log_action(
         db=db,
         action=models.AuditAction.SHARE_CREATED,
         actor_user_id=owner.id,
@@ -246,8 +246,14 @@ def create_share(
             "visibility": share.visibility.value,
             "web_published": share.web_published,
         },
+        commit=False,
     )
 
+    if posthog_service.enabled():
+        db.flush()
+        posthog_service.track_share_created(db, owner.id, audit.id)
+    db.commit()
+    db.refresh(share)
     return share
 
 
@@ -456,18 +462,24 @@ def delete_share(
     db: Session,
     share: models.Share,
     actor_user_id: uuid.UUID | None = None,
+    *,
+    commit: bool = True,
 ) -> None:
-    # Log before deletion
+    # Persist the audit entry before deleting the share.
     audit_service.log_action(
         db=db,
         action=models.AuditAction.SHARE_DELETED,
         actor_user_id=actor_user_id,
         target_share_id=share.id,
         details={"kind": share.kind.value, "path": share.path},
+        commit=commit,
     )
 
+    if not commit:
+        db.flush()
     db.delete(share)
-    db.commit()
+    if commit:
+        db.commit()
 
 
 def add_member(
@@ -475,6 +487,7 @@ def add_member(
     share: models.Share,
     payload: share_schema.ShareMemberCreate,
     actor_user_id: uuid.UUID | None = None,
+    quota_warning: Callable[[], None] | None = None,
 ) -> dict:
     # Validate user exists BEFORE any DB modifications
     user = db.get(models.User, payload.user_id)
@@ -488,14 +501,16 @@ def add_member(
 
     member = _get_member(db, share.id, payload.user_id)
     is_update = member is not None
+    members_before = (
+        usage_service.count_share_members(db, share.id)
+        if not is_update and posthog_service.enabled()
+        else None
+    )
     if member:
         member.role = payload.role
     else:
         member = models.ShareMember(share_id=share.id, user_id=payload.user_id, role=payload.role)
         db.add(member)
-    db.commit()
-    db.refresh(member)
-
     # Log member addition or update
     action = (
         models.AuditAction.SHARE_MEMBER_UPDATED
@@ -509,7 +524,17 @@ def add_member(
         target_user_id=payload.user_id,
         target_share_id=share.id,
         details={"role": payload.role.value},
+        commit=False,
     )
+
+    if members_before is not None and members_before < 2:
+        posthog_service.track_member_added(
+            db, share.owner_user_id, share.id, reached=members_before == 1
+        )
+    db.commit()
+    if not is_update and quota_warning is not None:
+        quota_warning()
+    db.refresh(member)
 
     return {
         "id": member.id,

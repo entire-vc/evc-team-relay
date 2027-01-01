@@ -8,7 +8,7 @@ from urllib.parse import quote, urlencode, urlsplit
 import httpx
 from fastapi import APIRouter, Depends, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from app.api.routers import billing, connect_ui
@@ -16,7 +16,7 @@ from app.clients.billing_client import BillingServiceError
 from app.core.config import get_settings
 from app.db import models
 from app.db.session import get_db
-from app.services import billing_service, oauth_link_service, oauth_service
+from app.services import billing_service, oauth_link_service, oauth_service, posthog_service
 from app.utils.url import ACCOUNT_B2B_URL, get_base_url, sanitize_account_return_path
 
 router = APIRouter(prefix="/account", tags=["account-ui"])
@@ -91,6 +91,7 @@ def account_page(request: Request, db: Session = Depends(get_db)):
         "account/index.html",
         {
             "user": user,
+            "show_sra": user is not None and user.sra_answer == posthog_service.SRA_PENDING,
             "is_ru": is_ru,
             "checkout_enabled": checkout_enabled,
             "auto_renew_price_ids": _ru_auto_renew_price_ids() if checkout_enabled else (),
@@ -103,6 +104,32 @@ def account_page(request: Request, db: Session = Depends(get_db)):
         csrf_token=connect_ui._get_or_create_csrf_token(request),
         no_store=True,
     )
+
+
+@router.post("/sra")
+def account_sra(
+    request: Request,
+    answer: Annotated[str, Form()],
+    csrf_token: Annotated[str, Form()],
+    db: Session = Depends(get_db),
+):
+    user = connect_ui._get_current_user_from_cookie(request, db)
+    if user is None:
+        raise HTTPException(401, "Not authenticated")
+    connect_ui._verify_csrf(request, csrf_token)
+    if answer != posthog_service.SRA_SKIP and answer not in posthog_service.SRA_CATEGORIES:
+        raise HTTPException(400, "Invalid survey answer")
+
+    updated_user = db.scalar(
+        update(models.User)
+        .where(models.User.id == user.id, models.User.sra_answer == posthog_service.SRA_PENDING)
+        .values(sra_answer=answer)
+        .returning(models.User.id)
+    )
+    if updated_user is not None:
+        posthog_service.track_sra_answer(db, updated_user, answer)
+    db.commit()
+    return RedirectResponse("/account/", status_code=303, headers={"Cache-Control": "no-store"})
 
 
 @router.get("/billing", response_class=HTMLResponse)

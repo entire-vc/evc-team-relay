@@ -33,6 +33,7 @@ from app.services import (
     instance_settings_service,
     oauth_link_service,
     oauth_service,
+    posthog_service,
     session_service,
     totp_service,
 )
@@ -150,11 +151,12 @@ def _oauth_provider_links(
     next_path: str,
 ) -> list[dict[str, str]]:
     base_url = get_base_url(request)
+    attribution = posthog_service.utm_query_suffix(request.query_params)
     return [
         {
             "name": p.name,
             "display_name": p.name.title(),
-            "authorize_url": build_connect_oauth_url(base_url, p.name, next_path),
+            "authorize_url": build_connect_oauth_url(base_url, p.name, next_path) + attribution,
         }
         for p in providers
     ]
@@ -181,8 +183,9 @@ def _account_oauth_options(
         and "error" not in request.query_params
         and request.query_params.get("logged_out") != "1"
     ):
+        attribution = posthog_service.utm_query_suffix(request.query_params)
         return [], RedirectResponse(
-            f"/v1/auth/oauth/casdoor/login?next={quote(next_path, safe='')}",
+            f"/v1/auth/oauth/casdoor/login?next={quote(next_path, safe='')}{attribution}",
             status_code=303,
             headers=ACCOUNT_OAUTH_HEADERS,
         )

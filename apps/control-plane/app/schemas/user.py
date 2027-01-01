@@ -24,7 +24,8 @@ class UserUpdate(BaseModel):
 
 class UserRead(BaseModel):
     id: uuid.UUID
-    email: EmailStr
+    # OIDC can store addresses on reserved domains such as .invalid.
+    email: str
     is_active: bool
     is_admin: bool
 

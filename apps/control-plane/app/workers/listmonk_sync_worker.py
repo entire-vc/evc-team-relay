@@ -15,6 +15,7 @@ Environment:
     LISTMONK_URL: Listmonk base URL (e.g. https://lists.example.com)
     LISTMONK_API_USER: Listmonk API username (default: api)
     LISTMONK_API_PASSWORD: Listmonk API password
+    LISTMONK_RELAY_TOKEN: Relay subscriber endpoint token (requires HTTPS LISTMONK_URL)
     LISTMONK_LIST_ID: List ID (default: 8)
     LISTMONK_SYNC_INTERVAL: Poll interval in seconds (default: 300)
 """
@@ -105,11 +106,9 @@ async def _run_backfill_if_due(svc, db) -> None:
     logger.info("Starting nightly full backfill to Listmonk")
     count = await svc.backfill_all(db)
 
-    now_iso = datetime.now(tz=timezone.utc).isoformat()
-    _set_setting(db, _LAST_BACKFILL_KEY, now_iso)
-
-    # After backfill, advance cursor to now so incremental sync doesn't re-process
-    _set_setting(db, _CURSOR_KEY, now_iso)
+    # This schedules the next reconcile. Only the incremental pass advances
+    # its cursor, based on the rows it read and successfully processed.
+    _set_setting(db, _LAST_BACKFILL_KEY, datetime.now(tz=timezone.utc).isoformat())
 
     # Log current list count for acceptance criteria verification
     try:
@@ -128,7 +127,7 @@ async def main() -> None:
     settings = get_settings()
 
     if not settings.listmonk_enabled:
-        # A missing/misconfigured LISTMONK_URL or LISTMONK_API_PASSWORD is a
+        # A missing or misconfigured Listmonk setting is a
         # config defect, not a transient fault — sys.exit(1) here just hands
         # `restart: unless-stopped` an infinite crash-restart loop (env vars
         # are fixed at container start, so a restart can never fix it).
@@ -136,7 +135,8 @@ async def main() -> None:
         # and idle the sync loop so the process stays up in a visibly
         # misconfigured state until a human fixes the config (TR-50).
         logger.error(
-            "Listmonk sync disabled — set LISTMONK_URL and LISTMONK_API_PASSWORD. "
+            "Listmonk sync disabled — set LISTMONK_URL and LISTMONK_API_PASSWORD, "
+            "or an HTTPS LISTMONK_URL and LISTMONK_RELAY_TOKEN. "
             "Worker will idle (not exit) until the config is fixed and the "
             "container is recreated."
         )
@@ -167,8 +167,8 @@ async def main() -> None:
                     db.close()
             else:
                 logger.error(
-                    "Listmonk sync still disabled — set LISTMONK_URL and "
-                    "LISTMONK_API_PASSWORD and recreate the container."
+                    "Listmonk sync still disabled. Correct the worker configuration "
+                    "and recreate the container."
                 )
 
             for _ in range(settings.listmonk_sync_interval):

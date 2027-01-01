@@ -21,7 +21,7 @@ STUB_PLANS: dict[str, dict[str, Any]] = {
         },
     },
     "builder": {
-        "product_id": "prod_relay_builder",
+        "product_id": "prod_relay_pro",
         "name": "Relay Builder",
         "description": "For creators and teams",
         "price": {"amount": 900, "currency": "USD", "period": "month"},

@@ -8,6 +8,7 @@ import hmac
 import logging
 import secrets
 import uuid
+from datetime import timedelta
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -15,14 +16,15 @@ import httpx
 import jwt
 from authlib.integrations.httpx_client import AsyncOAuth2Client
 from fastapi import HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
+from app.core import security
 from app.core.config import get_settings
 from app.db import models
 from app.schemas import oauth as oauth_schema
-from app.services import argus_service, audit_service
+from app.services import argus_service, audit_service, posthog_service
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +41,8 @@ def generate_code_challenge(code_verifier: str) -> str:
 
 
 _STATE_HMAC_SEP = "."
+_SIGNUP_STATE_PREFIX = "signup."
+_SIGNUP_STATE_TTL = timedelta(minutes=15)
 
 
 def _compute_state_hmac(payload_b64: str, secret: str) -> str:
@@ -84,6 +88,31 @@ def decode_state(state: str) -> oauth_schema.OAuthStateData:
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Invalid state parameter: {e}",
         )
+
+
+def consume_sign_in_state(
+    db: Session, provider_name: str, state: str
+) -> oauth_schema.OAuthStateData:
+    if not state.startswith(_SIGNUP_STATE_PREFIX):
+        data = decode_state(state)
+        # Existing untagged and in-flight redirects can still sign in. Attribution
+        # comes only from the server record created by the authorize request.
+        return data.model_copy(update=dict.fromkeys(("utm_source", "utm_medium", "utm_campaign")))
+
+    signup_state = models.OAuthSignupState
+    payload = db.scalar(
+        delete(signup_state)
+        .where(
+            signup_state.state_hash == hashlib.sha256(state.encode()).hexdigest(),
+            signup_state.provider_name == provider_name,
+            signup_state.expires_at > security.utcnow(),
+        )
+        .returning(signup_state.payload)
+    )
+    if payload is None:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid OAuth state")
+    db.commit()
+    return oauth_schema.OAuthStateData.model_validate_json(payload)
 
 
 def get_oauth_providers(db: Session) -> list[models.OAuthProvider]:
@@ -203,13 +232,19 @@ def is_provider_configured(provider: models.OAuthProvider) -> bool:
 
 
 def generate_authorize_url(
+    db: Session,
     provider: models.OAuthProvider,
     redirect_uri: str,
     return_url: str | None = None,
+    *,
+    utm_campaign: str | None = None,
+    utm_source: str | None = None,
+    utm_medium: str | None = None,
 ) -> tuple[str, str]:
     """Generate OAuth authorize URL with PKCE.
 
     Args:
+        db: Database session
         provider: OAuth provider configuration
         redirect_uri: OAuth callback URL
         return_url: Optional URL to redirect to after OAuth callback
@@ -223,13 +258,30 @@ def generate_authorize_url(
     code_verifier = generate_code_verifier()
     code_challenge = generate_code_challenge(code_verifier)
 
-    # Create state data (includes return_url if provided)
+    tags = posthog_service.allowed_utm(
+        {"utm_campaign": utm_campaign, "utm_source": utm_source, "utm_medium": utm_medium}
+    )
     state_data = oauth_schema.OAuthStateData(
         code_verifier=code_verifier,
         redirect_uri=redirect_uri,
         return_url=return_url,
+        **tags,
     )
-    state_token = encode_state(state_data)
+    if tags:
+        state_token = _SIGNUP_STATE_PREFIX + secrets.token_urlsafe(32)
+        now = security.utcnow()
+        db.execute(delete(models.OAuthSignupState).where(models.OAuthSignupState.expires_at <= now))
+        db.add(
+            models.OAuthSignupState(
+                state_hash=hashlib.sha256(state_token.encode()).hexdigest(),
+                provider_name=provider.name,
+                payload=state_data.model_dump_json(),
+                expires_at=now + _SIGNUP_STATE_TTL,
+            )
+        )
+        db.commit()
+    else:
+        state_token = encode_state(state_data)
 
     # Build authorize URL
     # For Casdoor, the authorize endpoint is at /login/oauth/authorize
@@ -604,6 +656,10 @@ def create_user_from_oauth(
     groups: list[str] | None = None,
     *,
     email_verified: bool = False,
+    utm_campaign: str | None = None,
+    utm_source: str | None = None,
+    utm_medium: str | None = None,
+    signup_invite_id: uuid.UUID | None = None,
 ) -> models.User:
     """Create new user from OAuth profile (auto-registration).
 
@@ -634,8 +690,13 @@ def create_user_from_oauth(
         email=email,
         email_verified=email_verified,
         password_hash="",  # No password for OAuth-only accounts
+        signup_invite_id=signup_invite_id,
+        sra_answer=posthog_service.SRA_PENDING,
         is_admin=is_admin,
         is_active=True,
+        **posthog_service.allowed_utm(
+            {"utm_campaign": utm_campaign, "utm_source": utm_source, "utm_medium": utm_medium}
+        ),
     )
     db.add(user)
     db.flush()  # Get user ID
@@ -651,6 +712,7 @@ def create_user_from_oauth(
         picture_url=picture_url,
     )
     db.add(oauth_account)
+    posthog_service.track_signup(db, user.id)
     db.commit()
     db.refresh(user)
 

@@ -16,5 +16,5 @@ strip = true     # Strip symbols
 
 [patch.crates-io]
 rusty-s3 = { git = "https://github.com/dtkav/rusty-s3", branch = "main" }
-yrs = { git = "https://github.com/dtkav/y-crdt", rev = "4adcaa62a251bfde5f0ae9b11148413d78d60cd0" }
+yrs = { git = "https://github.com/dtkav/y-crdt", rev = "f3e0cac0c2d43ed4ead2678556bdeca4df82fb4f" }
 yrs-kvstore = { path = "crates/yrs-kvstore" }

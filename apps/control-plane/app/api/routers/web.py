@@ -42,7 +42,7 @@ from app.core.sync_origin import (
 )
 from app.db import models
 from app.db.session import get_db
-from app.services import share_service, sync_tombstones
+from app.services import posthog_service, share_service, sync_tombstones
 from app.services.web_session_service import WebSessionService
 
 logger = logging.getLogger(__name__)
@@ -63,10 +63,10 @@ def _require_private_web_auth(
     share: models.Share,
     db: Session,
     required_scope: str = "read",
-) -> str:
+) -> UUID | None:
     """Raise 401/403 if the request carries no valid credential for a PRIVATE share.
 
-    Returns how the caller authenticated: "agent_key" or "user".
+    Returns the authenticated user ID, or None for an agent key.
 
     Accepts (in order):
     1. X-Agent-Key header — non-expired, non-revoked key for this share.
@@ -140,7 +140,7 @@ def _require_private_web_auth(
                         db.commit()
                     except Exception:  # pragma: no cover - telemetry must not 500
                         db.rollback()
-                    return "agent_key"  # authenticated via agent key with sufficient scope
+                    return None  # authenticated via agent key with sufficient scope
 
     # --- User JWT path ---
     token: str | None = None
@@ -161,7 +161,7 @@ def _require_private_web_auth(
                 ).scalar_one_or_none()
                 if user and user.is_active:
                     if share.owner_user_id == user_id:
-                        return "user"  # authenticated as owner
+                        return user_id  # authenticated as owner
                     member = db.execute(
                         select(models.ShareMember).where(
                             models.ShareMember.share_id == share.id,
@@ -169,7 +169,7 @@ def _require_private_web_auth(
                         )
                     ).scalar_one_or_none()
                     if member is not None:
-                        return "user"  # authenticated as member
+                        return user_id  # authenticated as member
         except Exception:
             pass
 
@@ -582,7 +582,9 @@ def _is_unchanged(found, sha256: str) -> bool:
     return found is not None and found.sha256 == sha256 and found.has_content
 
 
-def _push_folder_item_pg(db: Session, share_id: UUID, path: str, fields: dict) -> bool:
+def _push_folder_item_pg(
+    db: Session, share_id: UUID, path: str, fields: dict, user_id: UUID | None
+) -> bool:
     """Write one item in place; returns False when nothing had to change.
 
     The share row is locked before the item index is looked up again, so the
@@ -607,11 +609,17 @@ def _push_folder_item_pg(db: Session, share_id: UUID, path: str, fields: dict) -
     else:
         item = {"path": path, "name": path.split("/")[-1], "type": "doc", **fields}
         db.execute(_APPEND_FOLDER_ITEM, {"share_id": share_id, "item": json.dumps(item)})
+    if user_id is not None and (found is None or found.sha256 != fields["sha256"]):
+        posthog_service.track_sync_change(
+            db, user_id, datetime.fromisoformat(fields["modified_at"])
+        )
     db.commit()
     return True
 
 
-def _push_folder_item_orm(db: Session, share: models.Share, path: str, fields: dict) -> bool:
+def _push_folder_item_orm(
+    db: Session, share: models.Share, path: str, fields: dict, user_id: UUID | None
+) -> bool:
     """Same contract as _push_folder_item_pg for databases without JSONB (SQLite tests)."""
     from sqlalchemy.orm.attributes import flag_modified
 
@@ -625,6 +633,7 @@ def _push_folder_item_orm(db: Session, share: models.Share, path: str, fields: d
     ):
         db.rollback()
         return False
+    content_changed = found is None or found.get("sha256") != fields["sha256"]
     if found is not None:
         found.update(fields)
     else:
@@ -632,6 +641,10 @@ def _push_folder_item_orm(db: Session, share: models.Share, path: str, fields: d
 
     share.web_folder_items = folder_items
     flag_modified(share, "web_folder_items")
+    if user_id is not None and content_changed:
+        posthog_service.track_sync_change(
+            db, user_id, datetime.fromisoformat(fields["modified_at"])
+        )
     db.commit()
     return True
 
@@ -701,7 +714,8 @@ def sync_folder_file_content(
         )
 
     # H-M scope-gate: write endpoint must reject read-only agent keys
-    auth_method = _require_private_web_auth(request, share, db, required_scope="write")
+    user_id = _require_private_web_auth(request, share, db, required_scope="write")
+    auth_method = "user" if user_id is not None else "agent_key"
 
     content_bytes = payload.content.encode("utf-8")
     fields = {
@@ -716,9 +730,9 @@ def sync_folder_file_content(
     }
 
     if db.get_bind().dialect.name == "postgresql":
-        changed = _push_folder_item_pg(db, share.id, path, fields)
+        changed = _push_folder_item_pg(db, share.id, path, fields, user_id)
     else:
-        changed = _push_folder_item_orm(db, share, path, fields)
+        changed = _push_folder_item_orm(db, share, path, fields, user_id)
 
     if not changed:
         return {"message": "File content unchanged", "path": path}

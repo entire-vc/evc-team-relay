@@ -17,7 +17,7 @@ from app.core.config import get_settings
 from app.core.logging import get_logger
 from app.db import models
 from app.db.session import get_db
-from app.services import audit_service, billing_lifecycle_service, billing_service
+from app.services import audit_service, billing_lifecycle_service, billing_service, posthog_service
 from app.services.email_service import get_email_service
 
 logger = get_logger(__name__)
@@ -137,6 +137,7 @@ async def _apply_b2b_subscription(db: Session, event_id: str, payload: dict) -> 
         cache_identity = billing_service.get_billing_identity(db, user)
         user.billing_subscription_id = subscription_id
         await billing_lifecycle_service.cancel_scheduled_deletion(db, user, commit=False)
+        billing_service.invalidate_free_entitlement_snapshot(db, user)
         audit_service.log_action(
             db=db,
             action=_EVENT_TO_AUDIT[event_type],
@@ -144,6 +145,9 @@ async def _apply_b2b_subscription(db: Session, event_id: str, payload: dict) -> 
             commit=False,
         )
         event.b2b_application = application
+        posthog_service.track_billing_lifecycle(
+            db, user.id, event_type, data, payload.get("metadata")
+        )
         db.commit()
     except HTTPException:
         db.rollback()
@@ -353,10 +357,22 @@ async def billing_webhook(
             extra={"event_id": event_id, "user_id": user_id, "event_type": event_type},
         )
 
-    # Store subscription_id on user if provided.
-    if user and subscription_id:
-        user.billing_subscription_id = subscription_id
+    # A late cancellation for a previous subscription must not replace the
+    # reference the deletion worker checks on Billing.
+    activated = event_type in _B2B_SUBSCRIPTION_EVENTS or (
+        event_type in _REACTIVATION_EVENTS and data.get("status") in ("active", "trialing")
+    )
+    if user and (subscription_id or activated):
+        if subscription_id and (
+            event_type not in _CANCELLATION_EVENTS or not user.billing_subscription_id
+        ):
+            user.billing_subscription_id = subscription_id
+        if activated:
+            billing_service.invalidate_free_entitlement_snapshot(db, user)
         db.commit()
+        if activated:
+            for identity in {user_id, billing_service.get_billing_identity(db, user)}:
+                billing_service.invalidate_cache(identity)
 
     # Offer §13.3: (re-)arm or abort the post-cancellation data-deletion
     # countdown. No-op unless billing_cancellation_data_deletion_enabled.
@@ -392,8 +408,11 @@ async def billing_webhook(
         event_type=event_type,
     )
     db.add(webhook_event)
+    if user:
+        posthog_service.track_billing_lifecycle(
+            db, user.id, event_type, data, payload.get("metadata")
+        )
     db.commit()
-
     logger.info(
         "Processed billing webhook",
         extra={"event_id": event_id, "event_type": event_type, "user_id": user_id},

@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 from app.clients import storage_client
 from app.core.config import get_settings
 from app.db import models
+from app.services import posthog_service
 
 
 def count_user_shares(db: Session, user_id: uuid.UUID) -> int:
@@ -42,7 +43,21 @@ _storage_cache: dict[str, tuple[int, float]] = {}
 _STORAGE_CACHE_TTL = 900  # 15 minutes
 
 
-async def get_user_storage_bytes(db: Session, user_id: uuid.UUID) -> int | None:
+async def get_user_storage_bytes(
+    db: Session,
+    user_id: uuid.UUID,
+    *,
+    billing_data: dict | None = None,
+    storage_limit: int | None = None,
+) -> int | None:
+    size = await _measure_user_storage(db, user_id)
+    if size is not None and posthog_service.enabled():
+        context = posthog_service.billing_context(billing_data or {})
+        posthog_service.track_storage(user_id, size, storage_limit, context)
+    return size
+
+
+async def _measure_user_storage(db: Session, user_id: uuid.UUID) -> int | None:
     """Calculate total storage bytes for a user from MinIO.
 
     Args:

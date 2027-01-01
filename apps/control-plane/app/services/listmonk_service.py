@@ -12,6 +12,7 @@ subscriber: casdoor (bool), registered_at (ISO), has_share (bool).
 from __future__ import annotations
 
 from datetime import datetime
+from itertools import groupby
 from typing import Any
 
 import httpx
@@ -64,7 +65,7 @@ _USERS_QUERY = text(
 
 _NEW_USERS_SINCE_QUERY = text(
     """
-    SELECT DISTINCT ON (u.id)
+    SELECT DISTINCT ON (u.created_at, u.id)
         u.id::text,
         u.email,
         u.created_at AS registered_at,
@@ -78,7 +79,7 @@ _NEW_USERS_SINCE_QUERY = text(
     LEFT JOIN user_oauth_accounts oa ON oa.user_id = u.id
     LEFT JOIN user_email_preferences pref ON pref.user_id = u.id
     WHERE u.is_active = true AND u.created_at > :since
-    ORDER BY u.id, oa.created_at DESC NULLS LAST
+    ORDER BY u.created_at, u.id, oa.created_at DESC NULLS LAST
     """
 )
 
@@ -96,11 +97,14 @@ class ListmonkService:
     async def start(self) -> None:
         settings = self._settings
         if not settings.listmonk_enabled:
-            logger.warning("Listmonk sync disabled — LISTMONK_URL or LISTMONK_API_PASSWORD not set")
+            logger.warning("Listmonk sync disabled by configuration")
             return
+        auth = None
+        if not settings.listmonk_relay_token:
+            auth = (settings.listmonk_api_user, settings.listmonk_api_password)
         self._client = httpx.AsyncClient(
             base_url=settings.listmonk_url,
-            auth=(settings.listmonk_api_user, settings.listmonk_api_password),
+            auth=auth,
             timeout=15.0,
         )
 
@@ -124,7 +128,8 @@ class ListmonkService:
     ) -> bool:
         """Upsert one subscriber into the Listmonk list.
 
-        Returns True if synced, False if skipped due to opt-out or suppression.
+        Returns True if synced, False if excluded by recipient policy or Listmonk consent.
+        Raises on failed or unverifiable writes so the worker can retry them.
         """
         if not lifecycle_emails_on:
             logger.debug("Skipping %s — lifecycle_emails=false", email)
@@ -149,6 +154,23 @@ class ListmonkService:
             "registered_at": registered_at.isoformat(),
             "has_share": has_share,
         }
+        if token := settings.listmonk_relay_token:
+            response = await client.post(
+                "/api/relay/v1/subscribers",
+                headers={"Authorization": f"Bearer {token.get_secret_value()}"},
+                json={"email": email, "name": name, **attribs},
+            )
+            response.raise_for_status()
+            if response.status_code != 200:
+                raise RuntimeError("Relay Listmonk subscriber write did not return HTTP 200")
+            data = response.json()
+            result = data.get("result") if isinstance(data, dict) else None
+            if result == "synced":
+                return True
+            if result in ("unsubscribed", "blocklisted", "disabled"):
+                return False
+            raise RuntimeError("Relay Listmonk subscriber write returned an unknown result")
+
         payload = {
             "email": email,
             "name": name,
@@ -160,25 +182,14 @@ class ListmonkService:
 
         resp = await client.post("/api/subscribers", json=payload)
 
-        if resp.status_code == 200:
-            return True
-
         if resp.status_code == 409:
-            # Already exists — fetch by email and update attribs + list membership
-            return await self._update_existing(client, email, name, attribs)
+            return await self._sync_existing_membership(client, email)
 
         resp.raise_for_status()
-        return False
+        self._verify_membership(resp)
+        return True
 
-    async def _update_existing(
-        self,
-        client: httpx.AsyncClient,
-        email: str,
-        name: str,
-        attribs: dict[str, Any],
-    ) -> bool:
-        settings = self._settings
-        # Lookup subscriber by email
+    async def _find_subscriber(self, client: httpx.AsyncClient, email: str) -> dict:
         search = await client.get(
             "/api/subscribers",
             params={"query": f"subscribers.email = '{_sql_string_literal(email)}'", "per_page": 1},
@@ -186,31 +197,48 @@ class ListmonkService:
         search.raise_for_status()
         results = search.json().get("data", {}).get("results", [])
         if not results:
-            logger.warning("Subscriber %s returned 409 but not found in lookup — skipping", email)
+            raise RuntimeError("Listmonk returned 409 but the subscriber lookup was empty")
+        return results[0]
+
+    def _target_membership(self, subscriber: dict) -> dict | None:
+        return next(
+            (item for item in subscriber["lists"] if item["id"] == self._settings.listmonk_list_id),
+            None,
+        )
+
+    def _verify_membership(self, response: httpx.Response) -> None:
+        # Listmonk can return 200 after filtering unpermitted list IDs out of a write.
+        if self._target_membership(response.json()["data"]) is None:
+            raise RuntimeError("Listmonk write did not retain the target list membership")
+
+    async def _sync_existing_membership(self, client: httpx.AsyncClient, email: str) -> bool:
+        sub = await self._find_subscriber(client, email)
+        if sub["status"] != "enabled":
             return False
+        membership = self._target_membership(sub)
+        if membership is not None:
+            return membership["subscription_status"] != "unsubscribed"
 
-        sub = results[0]
-        sub_id = sub["id"]
-        existing_lists = [lst["id"] for lst in sub.get("lists", [])]
-        if settings.listmonk_list_id not in existing_lists:
-            existing_lists.append(settings.listmonk_list_id)
-
-        # Merge attribs (keep any existing keys, overwrite ours)
-        merged_attribs = {**sub.get("attribs", {}), **attribs}
-
-        put_resp = await client.put(
-            f"/api/subscribers/{sub_id}",
+        # Updating the subscriber resource can replace lists hidden from this
+        # account. Add-by-query inserts only the target membership and leaves
+        # any existing status intact if it appeared after the lookup.
+        resp = await client.put(
+            "/api/subscribers/query/lists",
             json={
-                "email": email,
-                "name": name,
-                "status": sub.get("status", "enabled"),
-                "lists": existing_lists,
-                "attribs": merged_attribs,
-                "preconfirm_subscriptions": True,
+                "query": f"subscribers.id = {int(sub['id'])} AND subscribers.status = 'enabled'",
+                "action": "add",
+                "target_list_ids": [self._settings.listmonk_list_id],
+                "status": "confirmed",
             },
         )
-        put_resp.raise_for_status()
-        return True
+        resp.raise_for_status()
+        sub = await self._find_subscriber(client, email)
+        if sub["status"] != "enabled":
+            return False
+        membership = self._target_membership(sub)
+        if membership is None:
+            raise RuntimeError("Listmonk write did not retain the target list membership")
+        return membership["subscription_status"] != "unsubscribed"
 
     # ------------------------------------------------------------------
     # Batch sync methods called by the worker
@@ -219,13 +247,10 @@ class ListmonkService:
     async def sync_new_users(self, db: Session, since: datetime) -> tuple[int, datetime | None]:
         """Sync users created after `since`. Returns (synced_count, max_created_at).
 
-        `max_ts` only advances while every row so far has been attempted
-        without raising. Once a row raises, the watermark freezes at the
-        last known-good `registered_at` — later rows in the same batch are
-        still attempted (a persistently-broken row shouldn't block newer
-        registrations forever), but the cursor never jumps past a row that
-        hasn't successfully synced, so the failed row gets retried on the
-        next cycle instead of silently skipped for up to 24h.
+        Rows are ordered by registration time. An entire timestamp group
+        must finish before the cursor can advance to it because the next
+        poll uses a strict timestamp comparison. Continue attempting newer
+        rows after a failure while keeping them eligible for replay.
         """
         rows = db.execute(_NEW_USERS_SINCE_QUERY, {"since": since}).fetchall()
         if not rows:
@@ -235,24 +260,23 @@ class ListmonkService:
         max_ts: datetime | None = None
         failed = False
 
-        for row in rows:
-            try:
-                ok = await self.upsert_subscriber(
-                    email=row.email,
-                    name=row.name,
-                    casdoor=bool(row.casdoor),
-                    registered_at=row.registered_at,
-                    has_share=bool(row.has_share),
-                    lifecycle_emails_on=bool(row.lifecycle_emails),
-                )
-                if ok:
-                    synced += 1
-                # Advance past skipped users too, but never past a failure.
-                if not failed and (max_ts is None or row.registered_at > max_ts):
-                    max_ts = row.registered_at
-            except Exception:
-                logger.exception("Failed to upsert subscriber %s", row.email)
-                failed = True
+        for registered_at, group in groupby(rows, key=lambda row: row.registered_at):
+            for row in group:
+                try:
+                    ok = await self.upsert_subscriber(
+                        email=row.email,
+                        name=row.name,
+                        casdoor=bool(row.casdoor),
+                        registered_at=registered_at,
+                        has_share=bool(row.has_share),
+                        lifecycle_emails_on=bool(row.lifecycle_emails),
+                    )
+                    synced += int(ok)
+                except Exception:
+                    logger.exception("Failed to upsert subscriber %s", row.email)
+                    failed = True
+            if not failed:
+                max_ts = registered_at
 
         return synced, max_ts
 
@@ -261,6 +285,7 @@ class ListmonkService:
         rows = db.execute(_USERS_QUERY).fetchall()
         synced = 0
         skipped = 0
+        failed = 0
 
         for row in rows:
             try:
@@ -278,12 +303,22 @@ class ListmonkService:
                     skipped += 1
             except Exception:
                 logger.exception("Failed to upsert subscriber %s", row.email)
+                failed += 1
 
-        logger.info("Backfill complete: synced=%d skipped=%d total=%d", synced, skipped, len(rows))
+        logger.info(
+            "Backfill complete: synced=%d skipped=%d failed=%d total=%d",
+            synced,
+            skipped,
+            failed,
+            len(rows),
+        )
         return synced
 
     async def get_list_subscriber_count(self) -> int | None:
         """Return current subscriber count from Listmonk API for acceptance check."""
+        if self._settings.listmonk_relay_token:
+            # The worker token only grants access to the Relay subscriber endpoint.
+            return None
         client = self._client_or_raise()
         resp = await client.get(f"/api/lists/{self._settings.listmonk_list_id}")
         if resp.status_code != 200:

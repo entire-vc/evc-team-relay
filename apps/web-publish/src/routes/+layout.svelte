@@ -68,6 +68,13 @@
 	<main class="main-content" class:collapsed={sidebarCollapsed} class:home-page={isHomePage}>
 		<div class="content-wrapper" class:home-page={isHomePage}>
 			{@render children()}
+			{#if page.status === 200 && page.data?.share && !page.data?.needsPassword && data.footer}
+				<footer class="publish-footer">
+					<a href={data.footer.href} rel="noreferrer" referrerpolicy="no-referrer">
+						{data.footer.label}
+					</a>
+				</footer>
+			{/if}
 		</div>
 	</main>
 </div>
@@ -82,8 +89,8 @@
 		padding: 0;
 		font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial,
 			sans-serif;
-		background-color: var(--background);
-		color: var(--foreground);
+		background-color: hsl(var(--background));
+		color: hsl(var(--foreground));
 		line-height: 1.6;
 	}
 
@@ -132,6 +139,19 @@
 	.content-wrapper.home-page {
 		max-width: 1200px;
 		width: 100%;
+	}
+
+	.publish-footer {
+		margin-top: 2rem;
+		padding: 1rem 0;
+		border-top: 1px solid hsl(var(--border));
+		font-size: 0.875rem;
+	}
+
+	.publish-footer a {
+		color: hsl(var(--foreground));
+		text-decoration: underline;
+		text-underline-offset: 0.2em;
 	}
 
 	/* Mobile responsiveness */
