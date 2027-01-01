@@ -1,3 +1,5 @@
+import { PUBLIC_WEB_DOMAIN } from '$app/env/private';
+import { publishedNoteFooter } from '#lib/storefront.server.js';
 import type { LayoutServerLoad } from './$types';
 import { getServerInfo } from '#lib/api.js';
 import { LOGO_PROXY_PATH, proxyableLogoPath } from '#lib/branding.js';
@@ -5,7 +7,7 @@ import { LOGO_PROXY_PATH, proxyableLogoPath } from '#lib/branding.js';
 // Public URL for control plane (for branding assets)
 const PUBLIC_CONTROL_PLANE_URL = process.env.PUBLIC_CONTROL_PLANE_URL || '';
 
-export const load: LayoutServerLoad = async ({ url }) => {
+export const load: LayoutServerLoad = async () => {
 	// Fetch server info for branding
 	const serverInfo = await getServerInfo();
 
@@ -30,6 +32,7 @@ export const load: LayoutServerLoad = async ({ url }) => {
 	}
 
 	return {
-		serverInfo
+		serverInfo,
+		footer: publishedNoteFooter(PUBLIC_WEB_DOMAIN)
 	};
 };

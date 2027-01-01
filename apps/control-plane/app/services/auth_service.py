@@ -85,7 +85,9 @@ def register_user(
         is_admin=payload.is_admin,
         is_active=True,
     )
-    return user_service.create_user(db, user_payload, actor_user_id=actor_user_id)
+    return user_service.create_user(
+        db, user_payload, actor_user_id=actor_user_id, utm_campaign=payload.utm_campaign
+    )
 
 
 def bootstrap_admin_if_needed(db: Session) -> None:

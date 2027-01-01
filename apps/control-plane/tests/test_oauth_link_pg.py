@@ -1,4 +1,4 @@
-"""Real PostgreSQL commits: concurrent callbacks and revocation during the IdP round trip.
+"""Real PostgreSQL commits: OIDC user reads, concurrent callbacks and session revocation.
 
 Run only against the disposable FAULT_TEST_DATABASE_URL used by the CI PG job.
 The shared browser fixture substitutes external OIDC HTTP/JWKS only.
@@ -7,12 +7,15 @@ The shared browser fixture substitutes external OIDC HTTP/JWKS only.
 import asyncio
 import os
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from datetime import timedelta
 from threading import Barrier
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 import test_oauth_link as browser_flow
 from fastapi import HTTPException
+from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session, sessionmaker
 from test_oauth_link import begin, finish
@@ -50,6 +53,58 @@ def test_postgres_browser_link_preserves_profile(client, db_session, flow):
 @pytest.mark.parametrize("revoke_at", [None, "bridge", "callback"])
 def test_postgres_ordinary_oauth_revocation(client, db_session, flow, revoke_at):
     browser_flow.test_real_oauth_browser_session_revocation(client, db_session, flow, revoke_at)
+
+
+@pytest.mark.parametrize("historical", [True, False], ids=["historical", "new-oidc"])
+def test_postgres_user_reads_with_reserved_email(client, db_session, flow, test_user, historical):
+    existing, _, mapping, _, _, _, stub = flow
+    admin = models.User(email="operator@example.com", password_hash="", is_admin=True)
+    db_session.add(admin)
+    email = "synthetic@example.invalid"
+    existing.email = email if historical else "existing@example.com"
+    mapping.email = existing.email
+    if historical:
+        stub["sub"] = mapping.provider_user_id
+    db_session.commit()
+    admin_headers = {"Authorization": f"Bearer {security.create_access_token(str(admin.id))}"}
+    stub.update(email=email, groups=[])
+    stub["claims"].update(email=email, email_verified=True)
+
+    with closing(TestClient(client.app, raise_server_exceptions=False)) as api:
+        before = api.get("/v1/admin/users", headers=admin_headers)
+        start = api.get("/v1/auth/oauth/casdoor/login", follow_redirects=False)
+        assert start.status_code == 302
+        query = parse_qs(urlsplit(start.headers["location"]).query)
+        stub["challenge"] = query["code_challenge"][0]
+        callback = finish(api, query["state"][0])
+        assert callback.status_code == 302
+        assert urlsplit(callback.headers["location"]).path == "/connect/oauth/complete"
+        token = api.cookies["invite_token"]
+        user_headers = {"Authorization": f"Bearer {token}"}
+        user_id = security.decode_access_token(token)["sub"]
+
+        assert api.get("/v1/auth/me").status_code == 401
+        assert api.get("/v1/admin/users").status_code == 401
+        assert api.get("/v1/admin/users", headers=user_headers).status_code == 403
+        after = api.get("/v1/admin/users", headers=admin_headers)
+        me = api.get("/v1/auth/me", headers=user_headers)
+
+        read_statuses = (before.status_code, after.status_code, me.status_code)
+        assert read_statuses == (200, 200, 200), f"admin before, admin after, /me: {read_statuses}"
+        before_emails = {row["email"] for row in before.json()}
+        assert test_user.email in before_emails
+        assert (email in before_emails) == historical
+        after_by_id = {row["id"]: row for row in after.json()}
+        assert after_by_id[str(test_user.id)]["email"] == test_user.email
+        profile = me.json()
+        assert after_by_id[user_id] == profile
+        assert profile == {
+            "id": user_id,
+            "email": email,
+            "is_active": True,
+            "is_admin": False,
+        }
+        assert (user_id == str(existing.id)) == historical
 
 
 def test_parallel_callbacks_have_one_winner(client, db_session, db_connection, engine, flow):

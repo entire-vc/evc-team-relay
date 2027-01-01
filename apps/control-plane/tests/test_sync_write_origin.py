@@ -148,7 +148,7 @@ class TestSyncWriteOrigin:
             client, share.id, "a.md", b"# A", bearer(token, **{"X-Sync-Origin": "crdt"})
         )
 
-        assert resp.status_code == 200, resp.text
+        assert resp.status_code == 201, resp.text
         assert index_origin(client, share.id, bearer(token), "a.md") == "crdt"
 
     def test_user_jwt_without_header_is_external(
@@ -159,7 +159,7 @@ class TestSyncWriteOrigin:
 
         resp = sync_write(client, share.id, "a.md", b"# A", bearer(token))
 
-        assert resp.status_code == 200, resp.text
+        assert resp.status_code == 201, resp.text
         assert index_origin(client, share.id, bearer(token), "a.md") == "external"
 
     def test_agent_key_cannot_obtain_crdt(
@@ -176,7 +176,7 @@ class TestSyncWriteOrigin:
             {"X-Agent-Key": raw_key, "X-Sync-Origin": "crdt"},
         )
 
-        assert resp.status_code == 200, resp.text
+        assert resp.status_code == 201, resp.text
         assert index_origin(client, share.id, {"X-Agent-Key": raw_key}, "a.md") == "external"
 
     def test_agent_key_with_user_jwt_alongside_still_external(
@@ -196,7 +196,7 @@ class TestSyncWriteOrigin:
             bearer(token, **{"X-Agent-Key": raw_key, "X-Sync-Origin": "crdt"}),
         )
 
-        assert resp.status_code == 200, resp.text
+        assert resp.status_code == 201, resp.text
         assert index_origin(client, share.id, bearer(token), "a.md") == "external"
 
     def test_external_write_over_crdt_item_resets_origin(

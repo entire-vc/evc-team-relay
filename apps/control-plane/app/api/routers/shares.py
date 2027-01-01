@@ -41,7 +41,13 @@ from app.core.sync_origin import (
 from app.db import models
 from app.db.session import get_db
 from app.schemas import share as share_schema
-from app.services import billing_service, share_service, sync_tombstones, usage_service
+from app.services import (
+    billing_service,
+    posthog_service,
+    share_service,
+    sync_tombstones,
+    usage_service,
+)
 from app.services.notification_service import get_notification_service
 
 router = APIRouter(prefix="/shares", tags=["shares"])
@@ -109,24 +115,33 @@ async def create_share(
     current_user: models.User = Depends(deps.get_current_user),
 ):
     settings = get_settings()
+    share_warning = publication_warning = None
     if settings.billing_enabled:
         casdoor_id = billing_service.get_casdoor_id(db, current_user)
         share_count = usage_service.count_user_shares(db, current_user.id)
         published_count = (
             usage_service.count_web_published(db, current_user.id) if payload.web_published else 0
         )
+        owner_id = current_user.id
         db.close()
-        await billing_service.check_limit(casdoor_id, "max_shares", share_count)
+        share_warning = await billing_service.check_limit(
+            casdoor_id, "max_shares", share_count, owner_id
+        )
         if payload.web_published:
-            await billing_service.check_limit(
+            publication_warning = await billing_service.check_limit(
                 casdoor_id,
                 "max_web_published",
                 published_count,
+                owner_id,
             )
             await billing_service.check_visibility(casdoor_id, payload.visibility.value)
         db.add(current_user)
 
     share = share_service.create_share(db, current_user, payload)
+    if share_warning is not None:
+        share_warning()
+    if publication_warning is not None:
+        publication_warning()
 
     # Queue notifications (queues to DB, actual delivery is async via workers)
     notification_service = get_notification_service()
@@ -402,6 +417,15 @@ def _parse_etag_value(raw: str) -> str:
     return value.strip().lower()
 
 
+def _sync_entry_exists(item: dict[str, Any] | None) -> bool:
+    """Reserve paths for folders and stored files, but allow filling navigation entries."""
+    if item is None:
+        return False
+    return item.get("type") == "folder" or any(
+        item.get(key) for key in ("source", "sha256", "storage_key", "content")
+    )
+
+
 def _require_sync_precondition(
     if_match: str | None,
     if_none_match: str | None,
@@ -420,7 +444,7 @@ def _require_sync_precondition(
 
     - ``If-Match: <sha256>``  — the item must exist and its stored sha256 must
       be one of the supplied tags.
-    - ``If-None-Match: *``    — the item must NOT exist (create-only).
+    - ``If-None-Match: *``    — the path must be absent or a navigation-only entry.
     - ``If-Match: *`` is rejected: RFC-wise it only asserts existence, which is
       precisely the blind overwrite this endpoint refuses to perform.
     """
@@ -436,7 +460,7 @@ def _require_sync_precondition(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="If-None-Match is only supported as '*' (create-only)",
             )
-        if current is not None:
+        if _sync_entry_exists(current):
             raise HTTPException(
                 status_code=status.HTTP_412_PRECONDITION_FAILED,
                 detail=f"File already exists: {path}",
@@ -526,6 +550,7 @@ def _apply_sync_write(
     if_match: str | None,
     if_none_match: str | None,
     origin: str = SYNC_ORIGIN_EXTERNAL,
+    sync_user_id: uuid.UUID | None = None,
 ) -> tuple[SyncWriteResult, bool]:
     """Locked compare-and-swap for PUT /sync-write; blocking, run off the loop."""
     # Same storage layout as web-publish sync-upload: text is content-addressed
@@ -551,7 +576,9 @@ def _apply_sync_write(
             # client's connect/read timeouts bound how long the lock is held.
             _put_sync_object(storage_key, body, mime, is_text)
 
-        now_iso = security.utcnow().isoformat()
+        changed_at = security.utcnow()
+        now_iso = changed_at.isoformat()
+        content_changed = current is None or current.get("sha256") != sha256
         inline_content = (
             body.decode("utf-8", errors="replace") if (is_text and len(body) < 256 * 1024) else None
         )
@@ -570,15 +597,17 @@ def _apply_sync_write(
             # must stop being skipped by the clients' inbound path.
             "origin": origin,
         }
-        is_new_file = current is None
-        if is_new_file:
+        is_new_file = not _sync_entry_exists(current)
+        if current is None:
             folder_items.append(entry)
         else:
             current.update(entry)
 
         locked.web_folder_items = folder_items
         flag_modified(locked, "web_folder_items")
-        locked.web_content_updated_at = security.utcnow()
+        locked.web_content_updated_at = changed_at
+        if sync_user_id is not None and content_changed:
+            posthog_service.track_sync_change(db, sync_user_id, changed_at)
         db.commit()
     except BaseException:
         # Release the row lock now, not when the request finally unwinds.
@@ -588,7 +617,11 @@ def _apply_sync_write(
     return result, is_new_file
 
 
-@router.put("/{share_id}/sync-write", response_model=SyncWriteResult)
+@router.put(
+    "/{share_id}/sync-write",
+    response_model=SyncWriteResult,
+    responses={status.HTTP_201_CREATED: {"model": SyncWriteResult}},
+)
 @limiter.limit("60/minute")
 async def sync_write_file(
     request: Request,
@@ -607,8 +640,9 @@ async def sync_write_file(
     `write` scope. Body: raw bytes, max 25MB.
 
     Precondition (mandatory): `If-Match: "<sha256>"` to replace a known version,
-    or `If-None-Match: *` to create. A mismatch is 412 and writes nothing —
-    neither the object store nor the index is touched.
+    or `If-None-Match: *` to create. Creating a file (including filling a
+    navigation-only entry) returns 201. Replacing a file returns 200.
+    A mismatch returns 412 and leaves the object store and the index unchanged.
 
     `X-Sync-Origin: crdt` (user JWT only) records the version as the mirror of
     the live CRDT text (`origin=crdt` in files-index); an agent-key write is
@@ -633,6 +667,7 @@ async def sync_write_file(
     # Authentication is complete. A slow request body must not occupy the
     # database pool; the mutation below obtains a fresh, locked row.
     resolved_share_id = share.id
+    sync_user_id = current_user.id if auth_method == "user" and current_user else None
     db.close()
     body = await request.body()
     if len(body) > MAX_SYNC_WRITE_SIZE:
@@ -666,6 +701,7 @@ async def sync_write_file(
         if_match,
         if_none_match,
         origin,
+        sync_user_id,
     )
 
     logger.info(
@@ -685,6 +721,8 @@ async def sync_write_file(
 
     # The new version's tag, ready to be fed straight back as the next If-Match.
     response.headers["ETag"] = f'"{sha256}"'
+    if is_new_file:
+        response.status_code = status.HTTP_201_CREATED
     return result
 
 
@@ -732,6 +770,7 @@ def _apply_sync_delete(
     share_id: uuid.UUID,
     path: str,
     candidates: set[str],
+    sync_user_id: uuid.UUID | None = None,
 ) -> dict[str, Any]:
     """Locked compare-and-delete of the index entry for DELETE /sync-write.
 
@@ -765,8 +804,11 @@ def _apply_sync_delete(
         # removal, stops the public asset route serving what is left behind.
         locked.web_folder_items = [i for i in folder_items if i is not current]
         flag_modified(locked, "web_folder_items")
-        locked.web_content_updated_at = security.utcnow()
+        changed_at = security.utcnow()
+        locked.web_content_updated_at = changed_at
         sync_tombstones.record(db, share_id, path)
+        if sync_user_id is not None:
+            posthog_service.track_sync_change(db, sync_user_id, changed_at)
         db.commit()
     except BaseException:
         db.rollback()
@@ -812,8 +854,11 @@ async def sync_delete_file(
     candidates = _require_delete_precondition(if_match, if_none_match)
 
     resolved_share_id = share.id
+    sync_user_id = current_user.id if auth_method == "user" and current_user else None
     db.close()
-    removed = await run_in_threadpool(_apply_sync_delete, db, resolved_share_id, path, candidates)
+    removed = await run_in_threadpool(
+        _apply_sync_delete, db, resolved_share_id, path, candidates, sync_user_id
+    )
 
     logger.info(
         "sync_delete",
@@ -1423,6 +1468,7 @@ def _apply_share_update(
     current_user: models.User,
 ) -> share_schema.ShareRead:
     settings = get_settings()
+    publication_warning = None
     if settings.billing_enabled:
         new_web_published = (
             payload.web_published if payload.web_published is not None else share.web_published
@@ -1437,10 +1483,15 @@ def _apply_share_update(
             published_count = (
                 usage_service.count_web_published(db, owner.id) if enabling_publication else 0
             )
+            owner_id = owner.id
             db.close()
             if enabling_publication:
-                anyio.from_thread.run(
-                    billing_service.check_limit, casdoor_id, "max_web_published", published_count
+                publication_warning = anyio.from_thread.run(
+                    billing_service.check_limit,
+                    casdoor_id,
+                    "max_web_published",
+                    published_count,
+                    owner_id,
                 )
             anyio.from_thread.run(
                 billing_service.check_visibility, casdoor_id, new_visibility.value
@@ -1456,6 +1507,8 @@ def _apply_share_update(
     }
 
     updated_share = share_service.update_share(db, share, payload, actor_user_id=current_user.id)
+    if publication_warning is not None:
+        publication_warning()
 
     # Build changes dict
     changes = {}
@@ -1540,21 +1593,27 @@ async def add_member(
     share_service.ensure_owner_or_admin(current_user, share)
 
     settings = get_settings()
+    member_warning = None
     if settings.billing_enabled:
         owner = _billing_owner(db, share, current_user)
         casdoor_id = billing_service.get_casdoor_id(db, owner)
-        member_count = usage_service.count_share_members(db, share.id)
+        member_count = usage_service.count_share_members(db, share_id)
+        owner_id = owner.id
         db.close()
-        await billing_service.check_limit(
+        member_warning = await billing_service.check_limit(
             casdoor_id,
             "max_members_per_share",
             member_count,
+            owner_id,
+            share_id,
         )
         db.add(share)
         db.add(current_user)
 
     # User validation is now done inside add_member service
-    result = share_service.add_member(db, share, payload, actor_user_id=current_user.id)
+    result = share_service.add_member(
+        db, share, payload, actor_user_id=current_user.id, quota_warning=member_warning
+    )
 
     # Get the member for notifications
     member = (

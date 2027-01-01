@@ -5,7 +5,7 @@ import uuid
 from datetime import timedelta
 
 from fastapi import HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import or_, select, update
 from sqlalchemy.orm import Session, joinedload
 
 from app.core import security
@@ -13,7 +13,14 @@ from app.core.config import get_settings
 from app.db import models
 from app.schemas import invite as invite_schema
 from app.schemas import user as user_schema
-from app.services import audit_service, billing_service, share_service, usage_service, user_service
+from app.services import (
+    audit_service,
+    billing_service,
+    posthog_service,
+    share_service,
+    usage_service,
+    user_service,
+)
 
 
 def generate_secure_token() -> str:
@@ -318,18 +325,44 @@ async def redeem_invite(
     # invite-link redemption is the far more common path and used to add the
     # ShareMember row unconditionally.
     #
-    # #5fc7ed2b: the check must run BEFORE create_user. create_user commits on
-    # its own, so a 403 raised after it left a committed account with no share
-    # and no membership that nothing ever cleaned up.
+    # Check before creating the user so a rejected invite has no signup side effects.
+    member_warning = None
     if not existing_member:
         settings = get_settings()
         if settings.billing_enabled:
             owner = invite.share.owner
             casdoor_id = billing_service.get_casdoor_id(db, owner)
-            await billing_service.check_limit(
+            member_warning = await billing_service.check_limit(
                 casdoor_id,
                 "max_members_per_share",
                 usage_service.count_share_members(db, invite.share_id),
+                owner.id,
+                invite.share_id,
+            )
+
+        # Billing can yield while an invite is revoked, expires or reaches its limit.
+        # Reserve a use in the same transaction that creates the membership.
+        now = security.utcnow()
+        invite_row = models.ShareInvite
+        reserved = db.scalar(
+            update(invite_row)
+            .where(
+                invite_row.id == invite.id,
+                invite_row.revoked_at.is_(None),
+                or_(invite_row.expires_at.is_(None), invite_row.expires_at >= now),
+                or_(
+                    invite_row.max_uses.is_(None),
+                    invite_row.max_uses == 0,
+                    invite_row.use_count < invite_row.max_uses,
+                ),
+            )
+            .values(use_count=invite_row.use_count + 1)
+            .returning(invite_row.id)
+            .execution_options(synchronize_session=False)
+        )
+        if reserved is None:
+            raise HTTPException(
+                status_code=status.HTTP_410_GONE, detail="Invite is no longer valid"
             )
 
     access_token = None
@@ -342,7 +375,13 @@ async def redeem_invite(
         )
 
         try:
-            user = user_service.create_user(db, user_payload)
+            user = user_service.create_user(
+                db,
+                user_payload,
+                utm_campaign=new_user_data.utm_campaign,
+                invited_by_share_id=invite.share_id,
+                commit=False,
+            )
             # Generate access token for new user
             access_token = security.create_access_token(str(user.id))
         except HTTPException as e:
@@ -354,7 +393,11 @@ async def redeem_invite(
             raise
 
     if not existing_member:
-        # Add user as member with atomic use count increment
+        members_before = (
+            usage_service.count_share_members(db, invite.share_id)
+            if posthog_service.enabled()
+            else None
+        )
         member = models.ShareMember(
             share_id=invite.share_id,
             user_id=user.id,
@@ -362,9 +405,10 @@ async def redeem_invite(
         )
         db.add(member)
 
-        # Atomic increment of use_count
-        invite.use_count += 1
-        db.add(invite)
+        if access_token is not None or user.signup_invite_id == invite.id:
+            user.invited_by_share_id = invite.share_id
+            user.signup_invite_id = None
+            posthog_service.track_invite_accepted(db, user.id)
 
         # Log redemption
         audit_service.log_action(
@@ -377,9 +421,18 @@ async def redeem_invite(
                 "role": invite.role.value,
                 "is_new_user": access_token is not None,
             },
+            commit=False,
         )
 
+        if members_before is not None and members_before < 2:
+            posthog_service.track_member_added(
+                db, invite.share.owner_user_id, invite.share_id, reached=members_before == 1
+            )
         db.commit()
+        if access_token is not None:
+            user_service.register_password_user_in_argus(user)
+        if member_warning is not None:
+            member_warning()
 
     return invite_schema.InviteRedeemResponse(
         user_id=user.id,

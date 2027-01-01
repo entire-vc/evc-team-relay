@@ -147,4 +147,8 @@
 		gap: 0.25rem !important;
 		height: auto !important;
 	}
+
+	.status-bar :global(.btn-compact:not(:hover)) {
+		color: inherit;
+	}
 </style>

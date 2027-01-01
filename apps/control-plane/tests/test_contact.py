@@ -137,7 +137,8 @@ def migrated_contact_db(client, monkeypatch):
         config.config_file_name = None
         config.set_main_option("script_location", "app/db/migrations")
         command.stamp(config, "202612260001")
-        command.upgrade(config, "head")
+        # This isolated schema contains only the contact migration's tables.
+        command.upgrade(config, "202612270001")
         sessions = sessionmaker(pg)
         monkeypatch.setattr(session_module, "_SessionLocal", sessions)
         yield sessions, config

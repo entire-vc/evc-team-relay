@@ -183,6 +183,6 @@ def test_api_created_write_scoped_key_can_write(client: TestClient, minio) -> No
         content=b"lands fine",
         headers=key_headers(raw_key, **{"Content-Type": "text/markdown", "If-None-Match": "*"}),
     )
-    assert write_resp.status_code == 200, write_resp.text
+    assert write_resp.status_code == 201, write_resp.text
     assert write_resp.json()["sha256"] == hashlib.sha256(b"lands fine").hexdigest()
     minio.put_object.assert_called_once()

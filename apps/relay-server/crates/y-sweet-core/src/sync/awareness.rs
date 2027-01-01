@@ -302,9 +302,18 @@ impl Encode for AwarenessUpdate {
 impl Decode for AwarenessUpdate {
     fn decode<D: Decoder>(decoder: &mut D) -> Result<Self, yrs::encoding::read::Error> {
         let len: usize = decoder.read_var()?;
-        let mut clients = HashMap::with_capacity(len);
+        // Even an empty entry needs a client ID, a clock, and a string length.
+        if len > decoder.remaining_len() / 3 {
+            return Err(yrs::encoding::read::Error::UnexpectedValue);
+        }
+        let mut clients = HashMap::new();
+        clients.try_reserve(len)?;
         for _ in 0..len {
-            let client_id = ClientID::new(decoder.read_var()?);
+            let client: u64 = decoder.read_var()?;
+            if client >> 53 != 0 {
+                return Err(yrs::encoding::read::Error::UnexpectedValue);
+            }
+            let client_id = ClientID::new(client);
             let clock: u32 = decoder.read_var()?;
             let json = decoder.read_string()?.to_string();
             clients.insert(client_id, AwarenessUpdateEntry { clock, json });
@@ -381,7 +390,28 @@ impl Event {
 mod test {
     use super::*;
     use std::sync::mpsc::{channel, Receiver};
+    use yrs::encoding::read::Read;
     use yrs::Doc;
+
+    #[test]
+    fn awareness_rejects_an_incomplete_entry_before_decoding_it() {
+        let update = AwarenessUpdate {
+            clients: HashMap::from([(
+                ClientID::new(1),
+                AwarenessUpdateEntry {
+                    clock: 1,
+                    json: "null".to_owned(),
+                },
+            )]),
+        };
+        let encoded = update.encode_v1();
+        let decoded = AwarenessUpdate::decode_v1(&encoded).unwrap();
+        assert_eq!(decoded.clients, update.clients);
+
+        let mut decoder = yrs::updates::decoder::DecoderV1::from(&encoded[..2]);
+        assert!(AwarenessUpdate::decode(&mut decoder).is_err());
+        assert_eq!(decoder.remaining_len(), 1);
+    }
 
     fn update(
         recv: &mut Receiver<Event>,

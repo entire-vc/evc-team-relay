@@ -61,6 +61,7 @@
   <title>{{ t.account }} · Team Relay</title>
   <link rel="icon" href="{{ branding.favicon_url }}">
   <link rel="stylesheet" href="/static/css/account-entire.css">
+  {% if show_sra %}<link rel="stylesheet" href="/static/css/account-sra.css">{% endif %}
   <!-- Static translations; Jinja's tojson escapes HTML-sensitive characters, including script terminators. -->
   <!-- nosemgrep: generic.html-templates.security.var-in-script-tag.var-in-script-tag -->
   <script id="account-strings" type="application/json">{{ t | tojson }}</script>
@@ -99,6 +100,7 @@
     {% else %}
     <nav aria-label="{{ t.account }}"><a href="/account/" aria-current="page">{{ t.overview }}</a><a href="/account/tokens">{{ t.tokens }}</a></nav>
     <div class="page-title"><div><h1>{{ t.intro }}</h1><p class="subtle email">{{ user.email }}</p></div><button id="refresh" class="secondary" type="button">{{ t.retry }}</button></div>
+    {% if show_sra %}{% include 'account/sra.html' %}{% endif %}
     <p id="account-message" role="status" aria-live="polite">{{ t.loading }}</p>
     {% if returned %}<p class="subtle">{{ t.returned }}</p>{% endif %}
     <section class="panel summary" aria-labelledby="current-heading">

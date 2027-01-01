@@ -13,6 +13,13 @@ const budget = JSON.parse(await readFile(new URL('budget.json', import.meta.url)
 const content = '# Performance fixture\n\nPublished document content is visible before hydration.\n\n' +
 	'## Reading\n\nA repeatable paragraph with a [local link](/perf-fixture/Notes/guide.md).\n\n'.repeat(12);
 const richContent = '# Renderer fixture\n\n```javascript\nconst answer = 42;\n```\n\n$$x^2 + y^2 = z^2$$\n\n```mermaid\ngraph TD; A-->B;\n```';
+const releaseOnly = process.argv.includes('--published-note-only');
+const webDomain = process.env.PUBLIC_WEB_DOMAIN || 'docs.entire.vc';
+const isRu = webDomain === 'docs.teamrelay.ru';
+const notePath = 'Notes/Пример #1.md';
+const noteRoute = '/release-fixture/Notes/' + encodeURIComponent('Пример-#1.md');
+const note = '# Published note\n\n> [!note] Publication check\n> That callout should survive reloading.\n\n' +
+	'[[#Details|Jump to details]]\n\n## Details\n\n![[badge.svg]]';
 const items = [{ path: 'README.md', name: 'README.md', type: 'doc' },
 	...Array.from({ length: 30 }, (_, i) => ({ path: `Notes/note-${i}.md`, name: `note-${i}.md`, type: 'doc' })),
 	{ path: 'Notes/guide.md', name: 'guide.md', type: 'doc' }];
@@ -31,6 +38,16 @@ const upstream = createServer((req, res) => {
 		res.end(logo);
 	} else if (url.pathname === '/v1/web/shares/perf-fixture/files') {
 		res.end(JSON.stringify({ path: url.searchParams.get('path'), content }));
+	} else if (url.pathname === '/v1/web/shares/release-fixture/files' && url.searchParams.get('path') === notePath) {
+		res.end(JSON.stringify({ path: notePath, content: note }));
+	} else if (url.pathname === '/v1/web/shares/release-fixture/assets' && url.searchParams.get('path') === 'badge.svg') {
+		res.setHeader('Content-Type', 'image/svg+xml');
+		res.end('<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48"><circle cx="24" cy="24" r="20" fill="#6d42ca"/></svg>');
+	} else if (url.pathname === '/v1/web/shares/release-fixture') {
+		res.end(JSON.stringify({ id: 'release-fixture', kind: 'folder', path: 'Published notes', visibility: 'public',
+			web_slug: 'release-fixture', web_noindex: true, created_at: '2026-01-01T00:00:00Z',
+			updated_at: '2026-01-01T00:00:00Z', web_content: null,
+			web_folder_items: [{ path: notePath, name: 'Пример #1.md', type: 'doc' }] }));
 	} else if (['/v1/web/shares/perf-fixture', '/v1/web/shares/renderer-fixture'].includes(url.pathname)) {
 		const rich = url.pathname.endsWith('/renderer-fixture');
 		res.end(JSON.stringify({ id: 'fixture', kind: rich ? 'doc' : 'folder', path: 'Fixture', visibility: 'public',
@@ -53,6 +70,7 @@ const server = spawn(process.execPath, ['build/index.js'], {
 	cwd: appRoot,
 	env: { ...process.env, HOST: '127.0.0.1', PORT: String(port), ORIGIN: origin,
 		CONTROL_PLANE_URL: upstreamUrl, PUBLIC_CONTROL_PLANE_URL: upstreamUrl,
+		PUBLIC_WEB_DOMAIN: webDomain, WEB_FRAME_ANCESTORS: isRu ? '' : 'https://embed.example.test',
 		PUBLIC_LAZY_RENDERERS_DISABLED: 'false' },
 	stdio: ['ignore', 'pipe', 'pipe']
 });
@@ -146,7 +164,7 @@ try {
 	}
 	assert.ok(ready, `Production server did not become ready: ${serverLog}`);
 	let failed = false;
-	for (const [name, entry] of Object.entries(budget)) {
+	for (const [name, entry] of releaseOnly ? [] : Object.entries(budget)) {
 		const spec = entry.browser;
 		assert.ok(spec && spec.runs >= 10 && spec.cpu_rate === 4, `Invalid browser budget for ${name}`);
 		for (const key of ['max_js_gzip_bytes', 'max_long_tasks', 'warn_tbt_ms', 'warn_lcp_ms', 'timing_tolerance']) {
@@ -171,12 +189,49 @@ try {
 		const page = await context.newPage();
 		const errors = [];
 		page.on('pageerror', error => errors.push(error.message));
-		await page.goto(origin + '/renderer-fixture');
-		await page.locator('.mermaid-rendered svg').waitFor({ timeout: 30000 });
-		assert.ok(await page.locator('pre code .hljs-keyword').count(), 'highlighted code');
-		assert.ok(await page.locator('.katex').count(), 'rendered formula');
+		if (!releaseOnly) {
+			await page.goto(origin + '/renderer-fixture');
+			await page.locator('.mermaid-rendered svg').waitFor({ timeout: 30000 });
+			assert.ok(await page.locator('pre code .hljs-keyword').count(), 'highlighted code');
+			assert.ok(await page.locator('.katex').count(), 'rendered formula');
+			report.renderer_smoke = 'PASS';
+		}
+
+		const expectedLink = isRu ? 'https://teamrelay.ru/?utm_source=webpublish'
+			: 'https://entire.vc/team-relay?utm_source=webpublish';
+		assert.equal((await page.goto(origin + '/release-fixture')).status(), 200);
+		assert.ok(await page.locator(`a[href="${noteRoute}"]`).count(), 'folder lists the encoded note route');
+		const first = await page.goto(origin + noteRoute);
+		assert.equal(first.status(), 200, 'direct GET serves the deep note');
+		const reloaded = await page.reload();
+		assert.equal(reloaded.status(), 200, 'reload serves the same deep note');
+		assert.equal(new URL(page.url()).pathname, noteRoute);
+		const footer = page.locator('main footer a');
+		assert.equal(await footer.getAttribute('href'), expectedLink);
+		assert.equal(await footer.getAttribute('referrerpolicy'), 'no-referrer');
+		assert.equal(await footer.innerText(), isRu ? 'Team Relay' : 'Entire VC Team Relay');
+		await page.locator('main .callout').getByText('Publication check').waitFor();
+		assert.equal(await page.getByRole('link', { name: 'Jump to details' }).getAttribute('href'), '#details');
+		assert.match(await reloaded.text(), /That callout should survive reloading/);
+
+		const csp = reloaded.headers()['content-security-policy'];
+		const scriptPolicy = csp.split(';').find(directive => directive.trim().startsWith('script-src '));
+		assert.match(scriptPolicy, /'nonce-[A-Za-z0-9+/=]+'/);
+		assert.doesNotMatch(scriptPolicy, /'unsafe-inline'|'unsafe-eval'/);
+		assert.match(csp, /(?:^|; )object-src 'none'/);
+		assert.ok(csp.includes(isRu ? "frame-ancestors 'none'" : "frame-ancestors 'self' https://embed.example.test"));
+		const svg = page.locator('main img[src$="/badge.svg"]');
+		await svg.waitFor();
+		await page.waitForFunction(() => document.querySelector('main img[src$="/badge.svg"]')?.naturalWidth === 48);
+		const asset = await page.request.get(new URL(await svg.getAttribute('src'), page.url()).href);
+		assert.equal(asset.status(), 200);
+		assert.match(asset.headers()['content-type'], /^image\/svg\+xml/);
+		const assetCsp = asset.headers()['content-security-policy'];
+		assert.match(assetCsp, /(?:^|; )script-src 'none'/);
+		assert.match(assetCsp, /(?:^|; )sandbox(?:;|$)/);
 		assert.deepEqual(errors, []);
-		report.renderer_smoke = 'PASS';
+		report.published_note_smoke = 'PASS';
+		console.log(`[ok] ${webDomain}: deep GET + reload 200, configured footer, SVG and CSP`);
 	} finally {
 		await context.close();
 	}
@@ -187,7 +242,8 @@ try {
 	console.error(error);
 	process.exitCode = 1;
 } finally {
-	await writeFile(new URL('browser-results.json', import.meta.url), JSON.stringify(report, null, 2) + '\n');
+	const reportName = isRu ? 'browser-results-ru.json' : 'browser-results.json';
+	await writeFile(new URL(reportName, import.meta.url), JSON.stringify(report, null, 2) + '\n');
 	await browser?.close();
 	if (server.exitCode === null && !serverError) {
 		const exited = once(server, 'exit');

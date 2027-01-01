@@ -26,7 +26,7 @@ from sqlalchemy.orm import Session
 from app.core.config import get_settings
 from app.core.logging import get_logger
 from app.db.models import LifecycleState, Share, User
-from app.services import share_service
+from app.services import billing_service, share_service
 from app.services.email_service import get_email_service
 
 logger = get_logger(__name__)
@@ -36,10 +36,13 @@ TRIGGER_CANCELLATION_DELETION = "billing_cancellation_deletion"
 
 def _get_state_row(db: Session, user_id) -> LifecycleState | None:
     return db.execute(
-        select(LifecycleState).where(
+        select(LifecycleState)
+        .where(
             LifecycleState.user_id == user_id,
             LifecycleState.trigger_key == TRIGGER_CANCELLATION_DELETION,
         )
+        .with_for_update()
+        .execution_options(populate_existing=True)
     ).scalar_one_or_none()
 
 
@@ -135,36 +138,69 @@ async def process_cancellation_deletions(db: Session) -> int:
         return 0
 
     now = datetime.now(timezone.utc)
-    due = (
-        db.execute(
-            select(LifecycleState).where(
-                LifecycleState.trigger_key == TRIGGER_CANCELLATION_DELETION,
-                LifecycleState.state == "pending",
-                LifecycleState.scheduled_at <= now,
-            )
+    due = db.scalars(
+        select(LifecycleState.user_id).where(
+            LifecycleState.trigger_key == TRIGGER_CANCELLATION_DELETION,
+            LifecycleState.state == "pending",
+            LifecycleState.scheduled_at <= now,
         )
-        .scalars()
-        .all()
-    )
+    ).all()
 
     email_svc = get_email_service()
     executed = 0
 
-    for row in due:
-        user = db.get(User, row.user_id)
+    for user_id in due:
+        # One transaction per owner. Keep the state lock through share deletion
+        # so concurrent workers or webhooks cannot execute this schedule twice.
+        row = _get_state_row(db, user_id)
+        if row is None or row.state != "pending" or row.scheduled_at is None:
+            db.rollback()
+            continue
+        scheduled_at = row.scheduled_at
+        if scheduled_at.tzinfo is None:
+            scheduled_at = scheduled_at.replace(tzinfo=timezone.utc)
+        if scheduled_at > now:
+            db.rollback()
+            continue
+        user = db.get(User, user_id, populate_existing=True)
         if user is None:
-            # Account itself is already gone via some other path — nothing left to do.
-            row.state = "executed"
-            row.sent_at = now
-            db.add(row)
-            db.commit()
+            db.rollback()
             continue
 
-        shares = db.execute(select(Share).where(Share.owner_user_id == user.id)).scalars().all()
-        for share in shares:
-            # Same deletion path the user-facing DELETE /shares/{id} endpoint
-            # uses (share_service.delete_share) — not a separate reimplementation.
-            share_service.delete_share(db, share, actor_user_id=None)
+        identity = billing_service.get_billing_identity(db, user)
+        status = await billing_service.live_subscription_status_for_deletion(
+            identity, user.billing_subscription_id
+        )
+        shares_deleted = 0
+        if status in ("cancelled", "expired"):
+            shares = db.scalars(select(Share).where(Share.owner_user_id == user_id)).all()
+            with db.begin_nested() as deletion:
+                for share in shares:
+                    share_service.delete_share(db, share, actor_user_id=None, commit=False)
+                db.flush()
+                # The old subscription lookup can overlap a replacement activation.
+                # Check current access after all share changes, before they can commit.
+                access = await billing_service.live_account_subscription_status(identity)
+                if access == "absent":
+                    shares_deleted = len(shares)
+                else:
+                    deletion.rollback()
+                    status = access
+        if status in ("active", "trialing"):
+            row.state = "cancelled"
+            db.commit()
+            logger.info(
+                "Cancellation-deletion aborted after live Billing check",
+                extra={"user_id": str(user_id)},
+            )
+            continue
+        if status not in ("cancelled", "expired"):
+            db.rollback()
+            logger.warning(
+                "Cancellation-deletion deferred: Billing did not confirm termination",
+                extra={"user_id": str(user_id)},
+            )
+            continue
 
         row.state = "executed"
         row.sent_at = now
@@ -175,7 +211,7 @@ async def process_cancellation_deletions(db: Session) -> int:
 
         logger.info(
             "Cancellation-deletion executed",
-            extra={"user_id": str(user.id), "shares_deleted": len(shares)},
+            extra={"user_id": str(user.id), "shares_deleted": shares_deleted},
         )
         executed += 1
 

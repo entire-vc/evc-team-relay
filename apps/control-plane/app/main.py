@@ -48,8 +48,12 @@ from app.core.ratelimit import rate_limit_key
 from app.db.session import get_sessionmaker
 from app.middleware import errors, logging
 from app.middleware.metrics import PrometheusMiddleware
-from app.services import auth_service, device_auth_service
-from app.services.billing_service import LimitExceededError, VisibilityNotAllowedError
+from app.services import auth_service, device_auth_service, posthog_service
+from app.services.billing_service import (
+    BillingEntitlementsUnavailable,
+    LimitExceededError,
+    VisibilityNotAllowedError,
+)
 from app.workers import metrics_worker, retention_worker
 
 # Rate limiter configuration
@@ -155,6 +159,13 @@ Get a token by calling `POST /auth/login` with valid credentials.
     app.add_exception_handler(SQLAlchemyError, errors.database_exception_handler)
     app.add_exception_handler(Exception, errors.general_exception_handler)
     app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+
+    async def billing_entitlements_unavailable(request, exc):
+        return await errors.http_exception_handler(
+            request, StarletteHTTPException(status_code=503, detail=exc.message)
+        )
+
+    app.add_exception_handler(BillingEntitlementsUnavailable, billing_entitlements_unavailable)
     app.add_exception_handler(LimitExceededError, errors.limit_exceeded_handler)
     app.add_exception_handler(VisibilityNotAllowedError, errors.visibility_not_allowed_handler)
 
@@ -318,6 +329,17 @@ Get a token by calling `POST /auth/login` with valid credentials.
         app.state.relay_private_key = private_key
         app.state.relay_public_key = public_key
         app.state.relay_key_id = key_id
+
+    @app.on_event("startup")
+    async def _start_telemetry_outbox() -> None:
+        if posthog_service.enabled():
+            app.state.telemetry_task = asyncio.create_task(posthog_service.run_outbox())
+
+    @app.on_event("shutdown")
+    async def _stop_telemetry_outbox() -> None:
+        task = getattr(app.state, "telemetry_task", None)
+        if task is not None:
+            task.cancel()
 
     @app.on_event("startup")
     async def _start_metrics_collector() -> None:

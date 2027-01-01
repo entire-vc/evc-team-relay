@@ -6,16 +6,22 @@ import asyncio
 import time
 import uuid
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from functools import partial
 from typing import Any, TypeVar
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
 from app.clients.billing_client import BillingClient, BillingServiceError
 from app.core.config import get_settings
 from app.core.logging import get_logger
 from app.core.metrics import BILLING_CIRCUIT_OPEN_TOTAL, BILLING_REQUEST_DURATION_SECONDS
-from app.db import models
+from app.db import models, session
+from app.services import posthog_service
 from app.services.billing_stub import (
     _format_entitlement_value,
     cancel_stub_subscription,
@@ -34,6 +40,34 @@ _RECEIPT_EMAIL_MAX_LENGTH = 320  # Billing's subscription request limit.
 # In-memory entitlements cache: {casdoor_id: (data, timestamp)}
 _entitlements_cache: dict[str, tuple[dict[str, Any], float]] = {}
 _CACHE_TTL_SECONDS = 300  # 5 minutes
+
+# Stale access is bounded across restarts. An unverified account gets a
+# retryable error until Billing confirms its plan.
+_SNAPSHOT_MAX_AGE = timedelta(hours=24)
+_FREE_ENTITLEMENTS = {
+    "relay": {
+        "max_shares": 3,
+        "max_members_per_share": 3,
+        "max_web_published": 1,
+        "allowed_web_visibility": ["public"],
+        "max_storage_bytes": 524288000,
+    },
+    "relay-ru": {
+        "max_shares": 1,
+        "max_members_per_share": 5,
+        "max_web_published": 1,
+        "allowed_web_visibility": ["public"],
+        "max_storage_bytes": 1073741824,
+        "max_file_size_bytes": 26214400,
+        "version_history_days": 7,
+    },
+}
+
+
+class BillingEntitlementsUnavailable(BillingServiceError):
+    def __init__(self) -> None:
+        super().__init__("billing_unavailable", "Billing entitlements temporarily unavailable", 503)
+
 
 # In-memory cache of the resolved free-tier product entitlements per
 # service_id: {service_id: (entitlements | None, timestamp)}. See
@@ -277,15 +311,104 @@ def _get_billing_client() -> BillingClient:
     """Get or create singleton billing client."""
     global _billing_client
     if _billing_client is None:
-        settings = get_settings()
-        _billing_client = BillingClient(
-            base_url=settings.billing_base_url,
-            service_token=settings.billing_service_token,
-            service_id=settings.billing_service_id,
-            signing_key_pem=settings.billing_signing_key_pem,
-            signing_key_id=settings.billing_signing_key_id,
-        )
+        _billing_client = _new_billing_client()
     return _billing_client
+
+
+def _new_billing_client() -> BillingClient:
+    settings = get_settings()
+    return BillingClient(
+        base_url=settings.billing_base_url,
+        service_token=settings.billing_service_token,
+        service_id=settings.billing_service_id,
+        signing_key_pem=settings.billing_signing_key_pem,
+        signing_key_id=settings.billing_signing_key_id,
+    )
+
+
+async def live_account_subscription_status(identity: str) -> str | None:
+    """Read current account access, including replacements and bundles."""
+    try:
+        client = _get_billing_client()
+        current = await _call_billing("get_entitlements", lambda: client.get_entitlements(identity))
+    except (BillingServiceError, ValueError):
+        return None
+    if not isinstance(current, dict) or "subscription" not in current:
+        return None
+    subscription = current["subscription"]
+    if subscription is None:
+        return "absent"
+    if isinstance(subscription, dict):
+        status = subscription.get("status")
+        if status in ("active", "trialing"):
+            return status
+    return None
+
+
+async def live_subscription_status_for_deletion(
+    identity: str, subscription_id: str | None
+) -> str | None:
+    """Check current access and, if absent, verify the recorded subscription directly."""
+    settings = get_settings()
+    if not settings.billing_enabled or settings.billing_stub_mode:
+        return None
+
+    access = await live_account_subscription_status(identity)
+    if access in ("active", "trialing"):
+        return access
+    if access != "absent" or not subscription_id:
+        return None
+
+    try:
+        client = _get_billing_client()
+        # No active entitlement is also possible during payment recovery or a pause.
+        details = await _call_billing(
+            "get_subscription", lambda: client.get_subscription(subscription_id)
+        )
+    except (BillingServiceError, ValueError):
+        return None
+    if (
+        not isinstance(details, dict)
+        or details.get("id") != subscription_id
+        or details.get("user_id") != identity
+        or details.get("service_id") != settings.billing_service_id
+    ):
+        return None
+    status = details.get("status")
+    if status not in ("cancelled", "expired"):
+        return None
+    period_end = details.get("current_period_end")
+    if not isinstance(period_end, str):
+        return None
+    try:
+        ended_at = datetime.fromisoformat(period_end.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    retention_days = max(
+        settings.billing_grace_period_days, settings.billing_cancellation_data_deletion_days
+    )
+    if ended_at.tzinfo is None or ended_at + timedelta(days=retention_days) > datetime.now(
+        timezone.utc
+    ):
+        return None
+    return status
+
+
+async def read_subscription_for_telemetry(subscription_id: str) -> dict[str, Any]:
+    # The worker owns this client's event loop and leaves the product circuit
+    # breaker and entitlement cache untouched.
+    client = _new_billing_client()
+    try:
+        details = await asyncio.wait_for(
+            client.get_subscription(subscription_id), timeout=_BILLING_CALL_TIMEOUT_SECONDS
+        )
+    except (BillingServiceError, TimeoutError, ValueError):
+        return {}
+    finally:
+        await client.close()
+    if isinstance(details, dict) and details.get("id", subscription_id) == subscription_id:
+        return details
+    return {}
 
 
 def get_casdoor_id(db: Session, user: models.User) -> str:
@@ -307,29 +430,9 @@ async def _get_catalog_free_entitlements() -> dict[str, Any] | None:
     """Resolve the CURRENT service_id's free-tier product entitlements from
     the live billing catalog (GET /products), cached for 5 minutes.
 
-    Each service_id has its own free product with its own currency/limits --
-    e.g. prod_relay_free (USD, max_shares=3) vs prod_relay_ru_free (RUB,
-    max_shares=1, max_members_per_share=5) -- so this must never be answered
-    from a hardcoded constant. That is exactly what the STUB_PLANS-based
-    fallback used to do everywhere it was called, and why RU users were
-    about to silently inherit USD-market limits the moment their control-
-    plane instance pointed at real billing (Mesh #963f0870). The billing
-    client is a per-process singleton constructed with settings.
-    billing_service_id, so get_products() is already scoped correctly --
-    there's no cross-service_id mixing risk here.
-
-    The "free" product is identified as the one carrying a zero-amount
-    price -- Billing Service's Product model has no separate tier/kind
-    field, price is the only reliable marker (see evc-billing
-    services/billing/app/models/billing.py and its seed migrations, which
-    give every free product exactly one price row with amount=0).
-
-    Returns None if the catalog has no zero-price product for this
-    service_id, or if the catalog itself couldn't be fetched. Callers MUST
-    treat None as "billing catalog is unavailable -- fall back to
-    STUB_PLANS as an emergency default", which is a different condition
-    from "user has no subscription" (that case is exactly what this
-    function resolves correctly).
+    A zero-price product is Billing's way of identifying the free product.
+    If the catalog is unavailable, the caller can use the storefront defaults
+    only for an account already confirmed to be on Free.
     """
     settings = get_settings()
     service_id = settings.billing_service_id
@@ -342,25 +445,32 @@ async def _get_catalog_free_entitlements() -> dict[str, Any] | None:
     try:
         client = _get_billing_client()
         result = await _call_billing("get_products", client.get_products)
-    except BillingServiceError:
+    except (BillingServiceError, ValueError):
         logger.exception(
-            "Billing catalog unreachable while resolving free-tier entitlements "
-            "for service_id=%s -- emergency STUB_PLANS fallback will be used",
+            "Billing catalog unreachable while resolving free-tier entitlements for service_id=%s",
             service_id,
         )
         return None
 
     free_entitlements: dict[str, Any] | None = None
-    for product in result.get("products", []):
-        prices = product.get("prices") or []
-        if any(price.get("amount") == 0 for price in prices):
-            free_entitlements = product.get("entitlements", {})
+    products = result.get("products") if isinstance(result, dict) else None
+    for product in products if isinstance(products, list) else []:
+        if not isinstance(product, dict):
+            continue
+        prices = product.get("prices")
+        entitlements = product.get("entitlements")
+        if (
+            isinstance(entitlements, dict)
+            and entitlements
+            and isinstance(prices, list)
+            and any(isinstance(price, dict) and price.get("amount") == 0 for price in prices)
+        ):
+            free_entitlements = entitlements
             break
 
     if free_entitlements is None:
         logger.warning(
-            "No zero-price product found in billing catalog for service_id=%s "
-            "-- emergency STUB_PLANS fallback will be used",
+            "No zero-price product found in billing catalog for service_id=%s",
             service_id,
         )
 
@@ -386,7 +496,7 @@ async def get_entitlements_cached(casdoor_id: str) -> dict[str, Any]:
     loop = asyncio.get_running_loop()
     inflight = _entitlements_inflight.get(casdoor_id)
     if inflight is None or inflight.get_loop() is not loop:
-        inflight = loop.create_task(_fetch_entitlements(casdoor_id, cached))
+        inflight = loop.create_task(_fetch_entitlements(casdoor_id))
         _entitlements_inflight[casdoor_id] = inflight
 
         def _forget(done: asyncio.Future[dict[str, Any]]) -> None:
@@ -398,64 +508,162 @@ async def get_entitlements_cached(casdoor_id: str) -> dict[str, Any]:
     return await asyncio.shield(inflight)
 
 
-async def _fetch_entitlements(
-    casdoor_id: str, cached: tuple[dict[str, Any], float] | None
-) -> dict[str, Any]:
+async def _fetch_entitlements(casdoor_id: str) -> dict[str, Any]:
     settings = get_settings()
     if settings.billing_stub_mode:
         data = await get_stub_entitlements(casdoor_id)
     else:
+        observed_at = datetime.now(timezone.utc)
         try:
             client = _get_billing_client()
             data = await _call_billing(
                 "get_entitlements", lambda: client.get_entitlements(casdoor_id)
             )
-        except BillingServiceError:
-            logger.exception("Failed to fetch entitlements from Billing Service")
-            # Fallback to cache if available, even if expired
-            if cached:
-                return cached[0]
-            # Last resort: stub entitlements, not cached -- the circuit breaker
-            # already spares Billing, and real entitlements return as soon as
-            # it recovers.
-            return _with_free_tier(await get_stub_entitlements(casdoor_id))
+        except (BillingServiceError, ValueError) as exc:
+            last_known = await asyncio.to_thread(
+                _read_entitlement_snapshot, casdoor_id, settings.billing_service_id
+            )
+            logger.warning(
+                "Billing entitlement refresh failed (snapshot=%s)", last_known is not None
+            )
+            if last_known is not None:
+                return last_known
+            raise BillingEntitlementsUnavailable() from exc
 
-    data = await _with_free_tier_from_catalog(data)
+        if not isinstance(data, dict) or not isinstance(data.get("entitlements"), dict):
+            raise BillingEntitlementsUnavailable()
+        if not data["entitlements"]:
+            if (
+                "subscription" not in data
+                or data["subscription"] is not None
+                or data.get("plan") not in ("free", "Free", None)
+            ):
+                raise BillingEntitlementsUnavailable()
+            data = data | {"entitlements": await _confirmed_free_entitlements()}
+        saved = await asyncio.to_thread(
+            _save_entitlement_snapshot, casdoor_id, settings.billing_service_id, data, observed_at
+        )
+        detached_free = (
+            data.get("subscription") is None
+            and _entitlements_inflight.get(casdoor_id) is not asyncio.current_task()
+        )
+        if not saved or detached_free:
+            newest = await asyncio.to_thread(
+                _read_entitlement_snapshot, casdoor_id, settings.billing_service_id
+            )
+            if newest is None:
+                raise BillingEntitlementsUnavailable()
+            return newest
 
-    # Update cache
-    _entitlements_cache[casdoor_id] = (data, time.monotonic())
+    if _entitlements_inflight.get(casdoor_id) is asyncio.current_task():
+        _entitlements_cache[casdoor_id] = (data, time.monotonic())
     return data
 
 
-def _with_free_tier(data: dict[str, Any]) -> dict[str, Any]:
-    """Fill empty free-plan entitlements from STUB_PLANS (emergency default)."""
-    if not data.get("entitlements") and data.get("plan") in ("free", "Free", None):
-        from app.services.billing_stub import STUB_PLANS
+def _read_entitlement_snapshot(identity: str, service_id: str) -> dict[str, Any] | None:
+    with session.get_sessionmaker()() as db:
+        user = find_user_by_billing_identity(db, identity)
+        if user is None:
+            return None
+        snapshot = db.get(models.BillingEntitlementSnapshot, (user.id, service_id))
+        if snapshot is None or not snapshot.data:
+            return None
+        observed_at = snapshot.observed_at
+        if observed_at.tzinfo is None:
+            observed_at = observed_at.replace(tzinfo=timezone.utc)
+        if datetime.now(timezone.utc) - observed_at >= _SNAPSHOT_MAX_AGE:
+            return None
+        if snapshot.data.get("subscription") is None:
+            cutoff = snapshot.free_invalidated_at
+            if cutoff is not None:
+                if cutoff.tzinfo is None:
+                    cutoff = cutoff.replace(tzinfo=timezone.utc)
+                if observed_at <= cutoff:
+                    return None
+            if snapshot.billing_subscription_id != user.billing_subscription_id:
+                return None
+        return snapshot.data
 
-        free_ent = STUB_PLANS["free"]["entitlements"]
-        data["entitlements"] = {k: _format_entitlement_value(v) for k, v in free_ent.items()}
-    return data
+
+def _save_entitlement_snapshot(
+    identity: str, service_id: str, data: dict[str, Any], observed_at: datetime
+) -> bool:
+    with session.get_sessionmaker().begin() as db:
+        user = find_user_by_billing_identity(db, identity)
+        if user is None:
+            return True
+        table = models.BillingEntitlementSnapshot
+        insert = sqlite_insert if db.get_bind().dialect.name == "sqlite" else pg_insert
+        values = {
+            "billing_subscription_id": user.billing_subscription_id,
+            "data": data,
+            "observed_at": observed_at,
+        }
+        may_replace = table.observed_at <= observed_at
+        if data.get("subscription") is None:
+            may_replace = may_replace & or_(
+                table.free_invalidated_at.is_(None), table.free_invalidated_at < observed_at
+            )
+        saved_user = db.scalar(
+            insert(table)
+            .values(user_id=user.id, service_id=service_id, **values)
+            .on_conflict_do_update(
+                index_elements=[table.user_id, table.service_id], set_=values, where=may_replace
+            )
+            .returning(table.user_id)
+        )
+        return saved_user is not None
 
 
-async def _with_free_tier_from_catalog(data: dict[str, Any]) -> dict[str, Any]:
-    # Free tier fallback: billing returns empty entitlements for users without
-    # subscription -- this is the normal state for the vast majority of users
-    # (exactly one active Relay subscription exists in prod as of this
-    # writing). Resolve the REAL free-tier product from the billing catalog
-    # for our service_id; STUB_PLANS is reserved for the separate case where
-    # the catalog fetch itself fails (see _get_catalog_free_entitlements).
-    if not data.get("entitlements") and data.get("plan") in ("free", "Free", None):
-        catalog_free = await _get_catalog_free_entitlements()
-        if catalog_free is not None:
-            data["entitlements"] = catalog_free
-        else:
-            _with_free_tier(data)
-    return data
+def invalidate_free_entitlement_snapshot(db: Session, user: models.User) -> None:
+    """Keep the activation boundary even if the free response has not arrived yet."""
+    settings = get_settings()
+    if settings.billing_stub_mode:
+        return
+    table = models.BillingEntitlementSnapshot
+    insert = sqlite_insert if db.get_bind().dialect.name == "sqlite" else pg_insert
+    activated_at = datetime.now(timezone.utc)
+    db.execute(
+        insert(table)
+        .values(
+            user_id=user.id,
+            service_id=settings.billing_service_id,
+            data={},
+            observed_at=activated_at,
+            free_invalidated_at=activated_at,
+        )
+        .on_conflict_do_update(
+            index_elements=[table.user_id, table.service_id],
+            set_={"free_invalidated_at": activated_at},
+            where=or_(
+                table.free_invalidated_at.is_(None), table.free_invalidated_at < activated_at
+            ),
+        )
+    )
+
+
+async def _confirmed_free_entitlements() -> dict[str, Any]:
+    entitlements = await _get_catalog_free_entitlements()
+    if entitlements is not None:
+        return entitlements
+    defaults = _FREE_ENTITLEMENTS.get(get_settings().billing_service_id)
+    if defaults is None:
+        raise BillingEntitlementsUnavailable()
+    return {key: _format_entitlement_value(value) for key, value in defaults.items()}
+
+
+def cached_entitlements_for_telemetry(identity: str) -> dict[str, Any]:
+    """Reuse billing context without making a network request on a telemetry cache miss."""
+    cached = _entitlements_cache.get(identity)
+    if cached and time.monotonic() - cached[1] < _CACHE_TTL_SECONDS:
+        return cached[0]
+    return {}
 
 
 def invalidate_cache(casdoor_id: str) -> None:
     """Invalidate cached entitlements for a user (called by webhook handler)."""
     _entitlements_cache.pop(casdoor_id, None)
+    _entitlements_inflight.pop(casdoor_id, None)
 
 
 def is_in_grace_period(subscription: dict[str, Any] | None) -> bool:
@@ -492,7 +700,13 @@ def is_in_grace_period(subscription: dict[str, Any] | None) -> bool:
         return False
 
 
-async def check_limit(casdoor_id: str, entitlement_key: str, current_count: int) -> None:
+async def check_limit(
+    casdoor_id: str,
+    entitlement_key: str,
+    current_count: int,
+    owner_id: uuid.UUID | None = None,
+    share_id: uuid.UUID | None = None,
+) -> Callable[[], None] | None:
     """Check if current usage is within plan limits.
 
     Accounts for grace period: if subscription is cancelled but within grace period,
@@ -503,9 +717,13 @@ async def check_limit(casdoor_id: str, entitlement_key: str, current_count: int)
         casdoor_id: User's Casdoor UUID
         entitlement_key: Entitlement key (e.g. 'max_shares')
         current_count: Current usage count
+        owner_id: Internal account UUID for quota telemetry
+        share_id: Share scope for membership quotas
 
     Raises:
         LimitExceededError: If the user has reached or exceeded the limit
+
+    Returns a quota warning to record if the increase commits.
     """
     data = await get_entitlements_cached(casdoor_id)
     plan_name = data.get("plan", "Unknown")
@@ -521,32 +739,36 @@ async def check_limit(casdoor_id: str, entitlement_key: str, current_count: int)
         # Grace period expired, use Free plan limits -- resolved from the
         # billing catalog for our service_id (see
         # _get_catalog_free_entitlements), not a hardcoded constant.
-        # STUB_PLANS is only the emergency fallback if the catalog itself
-        # is unreachable.
-        settings = get_settings()
-        if not settings.billing_stub_mode:
-            catalog_free = await _get_catalog_free_entitlements()
-            if catalog_free is not None:
-                entitlements = catalog_free
-            else:
-                from app.services.billing_stub import STUB_PLANS
-
-                entitlements = STUB_PLANS["free"]["entitlements"]
+        if not get_settings().billing_stub_mode:
+            entitlements = await _confirmed_free_entitlements()
             plan_name = "Free (expired)"
 
     max_value = _get_limit(entitlements, entitlement_key)
 
     # None means unlimited
     if max_value is None:
-        return
+        return None
 
-    if current_count >= max_value:
+    at_limit = current_count >= max_value
+    approaching = max_value >= 5 and (current_count + 1) * 100 >= max_value * 80
+    if owner_id is not None and (at_limit or approaching) and posthog_service.enabled():
+        context = posthog_service.billing_context(data)
+        if plan_name == "Free (expired)":
+            context = replace(context, tier="free")
+        if at_limit:
+            posthog_service.track_quota(owner_id, entitlement_key, 100, context, share_id)
+        else:
+            return partial(
+                posthog_service.track_quota, owner_id, entitlement_key, 80, context, share_id
+            )
+    if at_limit:
         raise LimitExceededError(
             limit=entitlement_key,
             current=current_count,
             max_value=max_value,
             plan=plan_name,
         )
+    return None
 
 
 async def check_visibility(casdoor_id: str, visibility: str) -> None:
@@ -573,15 +795,8 @@ async def check_visibility(casdoor_id: str, visibility: str) -> None:
         and subscription.get("status") in ("cancelled", "expired")
         and not is_in_grace_period(subscription)
     ):
-        settings = get_settings()
-        if not settings.billing_stub_mode:
-            catalog_free = await _get_catalog_free_entitlements()
-            if catalog_free is not None:
-                entitlements = catalog_free
-            else:
-                from app.services.billing_stub import STUB_PLANS
-
-                entitlements = STUB_PLANS["free"]["entitlements"]
+        if not get_settings().billing_stub_mode:
+            entitlements = await _confirmed_free_entitlements()
             plan_name = "Free (expired)"
 
     allowed = _get_allowed_list(entitlements, "allowed_web_visibility")
@@ -617,11 +832,13 @@ async def get_billing_plan(
     # Get current usage
     shares_count = usage_service.count_user_shares(db, user_id)
     web_published_count = usage_service.count_web_published(db, user_id)
-    storage_bytes = await usage_service.get_user_storage_bytes(db, user_id)
+    max_storage = _get_limit(entitlements, "max_storage_bytes")
+    storage_bytes = await usage_service.get_user_storage_bytes(
+        db, user_id, billing_data=data, storage_limit=max_storage
+    )
 
     max_shares = _get_limit(entitlements, "max_shares")
     max_web = _get_limit(entitlements, "max_web_published")
-    max_storage = _get_limit(entitlements, "max_storage_bytes")
     allowed_visibility = _get_allowed_list(entitlements, "allowed_web_visibility")
 
     return {
@@ -929,7 +1146,9 @@ async def get_usage_warnings(casdoor_id: str, db: Any, user_id: Any) -> list[str
     # Check storage
     max_storage = _get_limit(entitlements, "max_storage_bytes")
     if max_storage:
-        storage_bytes = await usage_service.get_user_storage_bytes(db, user_id)
+        storage_bytes = await usage_service.get_user_storage_bytes(
+            db, user_id, billing_data=data, storage_limit=max_storage
+        )
         if storage_bytes is not None and storage_bytes >= max_storage * 0.8:
             warnings.append("storage:approaching_limit")
 

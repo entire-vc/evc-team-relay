@@ -276,8 +276,50 @@ class TestAgentKeyConditionalWrite:
             content=b"brand new",
             headers=key_headers(raw_key, **{"Content-Type": "text/markdown", "If-None-Match": "*"}),
         )
-        assert resp.status_code == 200, resp.text
+        assert resp.status_code == 201, resp.text
         assert read_body(client, share.id, raw_key, "fresh.md") == "brand new"
+
+    def test_create_over_nav_placeholder(
+        self, client: TestClient, test_user: models.User, db_session: Session, minio, caplog
+    ):
+        path = "notes/first.md"
+        folder = {"path": "notes", "name": "notes", "type": "folder"}
+        placeholder = {"path": path, "name": "first.md", "type": "doc"}
+        sibling = {"path": "notes/second.md", "name": "second.md", "type": "doc"}
+        share = make_folder_share(
+            db_session, test_user, folder_items=[folder, placeholder, sibling]
+        )
+        raw_key = make_agent_key(db_session, share)
+        index_url = f"{BASE}/{share.id}/files-index"
+        index = client.get(index_url, headers=key_headers(raw_key))
+        assert index.status_code == 200, index.text
+        assert index.json() == []
+
+        with caplog.at_level("INFO", logger="app.api.routers.shares"):
+            resp = client.put(
+                f"{BASE}/{share.id}/sync-write",
+                params={"path": path},
+                content=b"first sync",
+                headers=key_headers(
+                    raw_key, **{"Content-Type": "text/markdown", "If-None-Match": "*"}
+                ),
+            )
+
+        assert resp.status_code == 201, resp.text
+        expected_sha = hashlib.sha256(b"first sync").hexdigest()
+        assert resp.headers["etag"] == f'"{expected_sha}"'
+        db_session.refresh(share)
+        items = share.web_folder_items
+        assert [item["path"] for item in items] == [folder["path"], path, sibling["path"]]
+        assert items[1]["source"] == "sync-artifact"
+        index = client.get(index_url, headers=key_headers(raw_key))
+        assert index.status_code == 200, index.text
+        assert [(item["path"], item["sha256"]) for item in index.json()] == [(path, expected_sha)]
+        assert read_body(client, share.id, raw_key, path) == "first sync"
+        sync_writes = [record for record in caplog.records if record.msg == "sync_write"]
+        assert len(sync_writes) == 1
+        assert sync_writes[0].is_new_file is True
+        minio.put_object.assert_called_once()
 
     def test_created_document_appears_in_files_index(
         self, client: TestClient, test_user: models.User, db_session: Session, minio
@@ -411,6 +453,42 @@ class TestStaleWriteIsRefusedAndChangesNothing:
         assert read_body(client, share.id, raw_key, "notes/hello.md") == "# Original"
         minio.put_object.assert_not_called()
 
+    @pytest.mark.parametrize(
+        "existing_fields",
+        [
+            pytest.param({"type": "folder"}, id="folder"),
+            pytest.param({"content": "published content"}, id="content"),
+            pytest.param({"sha256": "a" * 64}, id="sha256"),
+            pytest.param({"storage_key": "web-assets/existing.md"}, id="storage-key"),
+            pytest.param({"source": "sync-artifact"}, id="source"),
+        ],
+    )
+    def test_if_none_match_refuses_existing_folder_or_file_metadata(
+        self,
+        client: TestClient,
+        test_user: models.User,
+        db_session: Session,
+        minio,
+        existing_fields: dict[str, str],
+    ):
+        path = "existing.md"
+        item = {"path": path, "name": path, "type": "doc", **existing_fields}
+        share = make_folder_share(db_session, test_user, folder_items=[item])
+        raw_key = make_agent_key(db_session, share)
+
+        resp = client.put(
+            f"{BASE}/{share.id}/sync-write",
+            params={"path": path},
+            content=b"must not replace",
+            headers=key_headers(raw_key, **{"Content-Type": "text/markdown", "If-None-Match": "*"}),
+        )
+
+        assert resp.status_code == 412, resp.text
+        assert err_message(resp) == f"File already exists: {path}"
+        db_session.refresh(share)
+        assert share.web_folder_items == [item]
+        minio.put_object.assert_not_called()
+
     def test_if_match_on_absent_file_is_refused_and_creates_nothing(
         self, client: TestClient, test_user: models.User, db_session: Session, minio
     ):
@@ -516,7 +594,7 @@ class TestUnicodePaths:
             content="про ёлку".encode("utf-8"),
             headers=key_headers(raw_key, **{"Content-Type": "text/markdown", "If-None-Match": "*"}),
         )
-        assert create.status_code == 200, create.text
+        assert create.status_code == 201, create.text
         assert read_body(client, share.id, raw_key, path) == "про ёлку"
 
         index = client.get(f"{BASE}/{share.id}/files-index", headers=key_headers(raw_key)).json()
@@ -535,7 +613,7 @@ class TestUnicodePaths:
             content=b"release notes",
             headers=key_headers(raw_key, **{"Content-Type": "text/markdown", "If-None-Match": "*"}),
         )
-        assert create.status_code == 200, create.text
+        assert create.status_code == 201, create.text
 
     def test_diacritic_path_can_be_created(
         self, client: TestClient, test_user: models.User, db_session: Session, minio
@@ -550,7 +628,7 @@ class TestUnicodePaths:
             content=b"notes",
             headers=key_headers(raw_key, **{"Content-Type": "text/markdown", "If-None-Match": "*"}),
         )
-        assert create.status_code == 200, create.text
+        assert create.status_code == 201, create.text
 
     def test_traversal_still_rejected_alongside_widened_alphabet(
         self, client: TestClient, test_user: models.User, db_session: Session, minio
@@ -612,7 +690,7 @@ class TestDenyListPathValidation:
             content=b"content",
             headers=key_headers(raw_key, **{"Content-Type": "text/markdown", "If-None-Match": "*"}),
         )
-        assert resp.status_code == 200, resp.text
+        assert resp.status_code == 201, resp.text
 
     @pytest.mark.parametrize(
         "path",

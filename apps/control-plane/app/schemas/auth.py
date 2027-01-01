@@ -17,6 +17,7 @@ class RegisterRequest(BaseModel):
     email: EmailStr
     password: str = Field(min_length=8, max_length=128)
     is_admin: bool = False
+    utm_campaign: str | None = None
 
 
 class TokenResponse(BaseModel):

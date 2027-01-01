@@ -10,8 +10,10 @@ from __future__ import annotations
 import os
 from datetime import datetime, timedelta, timezone
 
+import httpx
 import pytest
 
+from app.clients.billing_client import BillingClient
 from app.core.config import get_settings
 from app.db.models import EmailQueue, LifecycleState, Share, ShareKind, ShareVisibility, User
 from app.services.billing_lifecycle_service import (
@@ -152,9 +154,58 @@ class TestCancelScheduledDeletion:
 
 
 class TestProcessCancellationDeletions:
+    @pytest.mark.parametrize(
+        ("final_access", "expected_state"),
+        [("absent", "executed"), ("replacement", "cancelled"), ("unavailable", "pending")],
+    )
     @pytest.mark.asyncio
-    async def test_deletes_shares_for_due_users_and_sends_confirmation(self, db_session):
+    async def test_deletes_shares_for_due_users_and_sends_confirmation(
+        self, db_session, monkeypatch, final_access, expected_state
+    ):
+        from app.services import billing_service
+
         user = _make_user(db_session)
+        user.billing_subscription_id = "sub_terminated"
+        db_session.commit()
+        monkeypatch.setenv("BILLING_ENABLED", "true")
+        monkeypatch.setenv("BILLING_STUB_MODE", "false")
+        monkeypatch.setenv("BILLING_SERVICE_ID", "relay")
+        get_settings.cache_clear()
+        calls = []
+
+        def upstream(request):
+            calls.append(request.url.path)
+            if "/entitlements/" in request.url.path:
+                if len(calls) > 1 and final_access == "replacement":
+                    return httpx.Response(
+                        200, json={"subscription": {"id": "sub_replacement", "status": "active"}}
+                    )
+                if len(calls) > 1 and final_access == "unavailable":
+                    return httpx.Response(503)
+                return httpx.Response(200, json={"subscription": None})
+            return httpx.Response(
+                200,
+                json={
+                    "id": "sub_terminated",
+                    "status": "cancelled",
+                    "user_id": str(user.id),
+                    "service_id": "relay",
+                    "current_period_end": (
+                        datetime.now(timezone.utc) - timedelta(days=40)
+                    ).isoformat(),
+                },
+            )
+
+        billing = BillingClient(
+            base_url="https://billing.test", service_token="test", service_id="relay"
+        )
+        await billing._client.aclose()
+        # mock: external Billing HTTP boundary.
+        billing._client = httpx.AsyncClient(
+            base_url="https://billing.test", transport=httpx.MockTransport(upstream)
+        )
+        monkeypatch.setattr(billing_service, "_billing_client", billing)
+        monkeypatch.setattr(billing_service, "_billing_circuit_open_until", 0.0)
         share = _make_share(db_session, user)
         await schedule_cancellation_deletion(db_session, user)
         # Force the schedule into the past so this cycle picks it up.
@@ -164,15 +215,20 @@ class TestProcessCancellationDeletions:
 
         executed = await process_cancellation_deletions(db_session)
 
-        assert executed == 1
-        assert db_session.get(Share, share.id) is None
-        assert _state_row(db_session, user.id).state == "executed"
+        await billing.close()
+        deleted = expected_state == "executed"
+        assert executed == int(deleted)
+        assert len(calls) == 3
+        assert calls[1].endswith("/subscriptions/sub_terminated")
+        assert calls[2] == calls[0]
+        assert (db_session.get(Share, share.id) is None) is deleted
+        assert _state_row(db_session, user.id).state == expected_state
         confirmation = (
             db_session.query(EmailQueue)
             .filter_by(to_email=user.email, email_type="billing_cancellation_deletion_executed")
             .one_or_none()
         )
-        assert confirmation is not None
+        assert (confirmation is not None) is deleted
 
     @pytest.mark.asyncio
     async def test_not_yet_due_is_left_alone(self, db_session):

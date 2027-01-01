@@ -1,0 +1,17 @@
+{% set answers = [
+  ('obsidian_community', 'Obsidian Community'),
+  ('ai_mcp', 'AI-агент / MCP' if is_ru else 'AI agent / MCP'),
+  ('search', 'Поиск' if is_ru else 'Search'),
+  ('invite', 'Приглашение / ссылка' if is_ru else 'Invite / share'),
+  ('other', 'Другое' if is_ru else 'Other')
+] %}
+<section class="account-sra" aria-labelledby="account-sra-question">
+  <h2 id="account-sra-question">{{ 'Откуда вы узнали о Team Relay?' if is_ru else 'How did you hear about Team Relay?' }}</h2>
+  <form class="account-sra-actions" method="post" action="/account/sra">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    {% for code, label in answers %}
+    <button type="submit" name="answer" value="{{ code }}">{{ label }}</button>
+    {% endfor %}
+    <button class="account-sra-skip" type="submit" name="answer" value="skip">{{ 'Пропустить' if is_ru else 'Skip' }}</button>
+  </form>
+</section>

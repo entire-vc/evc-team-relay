@@ -40,7 +40,7 @@ RUN set -eu; \
       *) echo "unsupported relay target architecture" >&2; exit 1 ;; \
     esac; \
     rustup target add "$rust_target"; \
-    cargo build --release --target "$rust_target"; \
+    cargo build --locked --release --package relay --target "$rust_target"; \
     mkdir -p /build/output; \
     cp "target/$rust_target/release/relay" /build/output/relay
 
@@ -54,7 +54,10 @@ WORKDIR /app
 COPY --from=docker.io/tailscale/tailscale:stable /usr/local/bin/tailscaled /usr/local/bin/tailscaled
 COPY --from=docker.io/tailscale/tailscale:stable /usr/local/bin/tailscale /usr/local/bin/tailscale
 RUN mkdir -p /var/run/tailscale /var/cache/tailscale /var/lib/tailscale
-RUN apt-get update && apt-get install -y ca-certificates curl && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && \
+    apt-get upgrade -y && \
+    apt-get install -y ca-certificates curl && \
+    rm -rf /var/lib/apt/lists/*
 
 # Add relay binary
 COPY --from=builder /build/output/relay /app/relay

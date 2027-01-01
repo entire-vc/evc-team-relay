@@ -23,7 +23,7 @@ import os
 import smtplib
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, patch
 
 import httpx
@@ -94,7 +94,7 @@ class TestBillingStub:
     async def test_get_stub_plans_returns_both_plans(self):
         plans = await billing_stub.get_stub_plans()
         ids = {p["id"] for p in plans}
-        assert ids == {"prod_relay_free", "prod_relay_builder"}
+        assert ids == {"prod_relay_free", "prod_relay_pro"}
 
     @pytest.mark.asyncio
     async def test_get_stub_plans_shape_matches_real_products_contract(self):
@@ -121,14 +121,12 @@ class TestBillingStub:
 
         free = next(p for p in plans if p["id"] == "prod_relay_free")
         assert free["prices"][0]["amount"] == 0
-        builder = next(p for p in plans if p["id"] == "prod_relay_builder")
+        builder = next(p for p in plans if p["id"] == "prod_relay_pro")
         assert builder["prices"][0]["amount"] == 900
 
     @pytest.mark.asyncio
     async def test_create_stub_checkout_not_available(self):
-        result = await billing_stub.create_stub_checkout(
-            "cid", {"product_id": "prod_relay_builder"}
-        )
+        result = await billing_stub.create_stub_checkout("cid", {"product_id": "prod_relay_pro"})
         assert result["subscription_id"] is None
         assert "stub" in result["message"].lower()
 
@@ -584,7 +582,9 @@ class TestBillingOwnerVsAdminCasdoorResolution:
 
         with (
             patch(
-                "app.api.routers.shares.billing_service.check_limit", new_callable=AsyncMock
+                "app.api.routers.shares.billing_service.check_limit",
+                new_callable=AsyncMock,
+                return_value=None,
             ) as mock_check_limit,
             patch(
                 "app.api.routers.shares.billing_service.check_visibility", new_callable=AsyncMock
@@ -596,7 +596,9 @@ class TestBillingOwnerVsAdminCasdoorResolution:
                 headers=auth_headers(admin_token),
             )
         assert resp.status_code == 200, resp.text
-        mock_check_limit.assert_awaited_once_with("owner-cid-update", "max_web_published", 0)
+        mock_check_limit.assert_awaited_once_with(
+            "owner-cid-update", "max_web_published", 0, owner.id
+        )
         mock_check_visibility.assert_awaited_once_with("owner-cid-update", "public")
 
     def test_add_member_by_admin_checks_owner_casdoor_id_not_admins(
@@ -631,7 +633,9 @@ class TestBillingOwnerVsAdminCasdoorResolution:
         share_id = share_resp.json()["id"]
 
         with patch(
-            "app.api.routers.shares.billing_service.check_limit", new_callable=AsyncMock
+            "app.api.routers.shares.billing_service.check_limit",
+            new_callable=AsyncMock,
+            return_value=None,
         ) as mock_check_limit:
             resp = client.post(
                 f"/shares/{share_id}/members",
@@ -639,7 +643,9 @@ class TestBillingOwnerVsAdminCasdoorResolution:
                 headers=auth_headers(admin_token),
             )
         assert resp.status_code == 201, resp.text
-        mock_check_limit.assert_awaited_once_with("owner-cid-members", "max_members_per_share", 0)
+        mock_check_limit.assert_awaited_once_with(
+            "owner-cid-members", "max_members_per_share", 0, owner.id, uuid.UUID(share_id)
+        )
 
 
 class TestGracePeriodFallbackViaRoute:
@@ -1100,7 +1106,7 @@ class TestCheckoutEndpoint:
         token = register_and_login(client, "checkout@example.com")
         resp = client.post(
             "/v1/billing/checkout",
-            json={"product_id": "prod_relay_builder"},
+            json={"product_id": "prod_relay_pro"},
             headers=auth_headers(token),
         )
         assert resp.status_code == 200
@@ -1573,6 +1579,149 @@ class TestBillingWebhook:
         finally:
             os.environ.pop("BILLING_CANCELLATION_DATA_DELETION_ENABLED", None)
             get_settings.cache_clear()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("events", "billing_status", "expected_state"),
+        [
+            (("cancelled",), 200, "cancelled"),
+            (("cancelled", "cancelled"), 200, "cancelled"),
+            (("activated", "cancelled", "cancelled"), 200, "cancelled"),
+            (("cancelled", "activated", "cancelled"), 200, "cancelled"),
+            (("cancelled",), 503, "pending"),
+        ],
+    )
+    async def test_due_cancellation_webhook_rechecks_live_billing(
+        self, client, db_session, monkeypatch, events, billing_status, expected_state
+    ):
+        from app.db.models import LifecycleState, Share, ShareKind, ShareVisibility
+        from app.services.billing_lifecycle_service import process_cancellation_deletions
+
+        monkeypatch.setenv("BILLING_CANCELLATION_DATA_DELETION_ENABLED", "true")
+        monkeypatch.setenv("BILLING_STUB_MODE", "false")
+        get_settings.cache_clear()
+        register_and_login(client, "late-cancel@example.com")
+        user = db_session.query(User).filter_by(email="late-cancel@example.com").one()
+        share = Share(
+            kind=ShareKind.FOLDER,
+            path="notes",
+            visibility=ShareVisibility.PRIVATE,
+            owner_user_id=user.id,
+        )
+        db_session.add(share)
+        db_session.commit()
+        share_id = share.id
+
+        first_cancel_id = None
+        for position, event in enumerate(events):
+            subscription_id = "current" if event == "activated" else "superseded"
+            is_duplicate = event == "cancelled" and position > 0 and events[position - 1] == event
+            response, event_id = self._post_webhook(
+                client,
+                {
+                    "event": f"subscription.{event}",
+                    "data": {"user_id": str(user.id), "subscription_id": subscription_id},
+                },
+                event_id=first_cancel_id if is_duplicate else None,
+            )
+            assert response.status_code == 200
+            if is_duplicate:
+                assert response.json()["duplicate"] is True
+            if event == "cancelled":
+                first_cancel_id = event_id
+
+        row = db_session.query(LifecycleState).filter_by(user_id=user.id).one()
+        row.scheduled_at = datetime.now(timezone.utc) - timedelta(minutes=1)
+        db_session.commit()
+        calls = []
+
+        def upstream(request):
+            calls.append(request.url.path)
+            return httpx.Response(
+                billing_status,
+                json={"subscription": {"id": "current", "status": "active"}},
+            )
+
+        # mock: external boundary — current Billing state differs from the webhook.
+        upstream_client = BillingClient("https://billing.test")
+        await upstream_client._client.aclose()
+        upstream_client._client = httpx.AsyncClient(
+            base_url="https://billing.test", transport=httpx.MockTransport(upstream)
+        )
+        monkeypatch.setattr(billing_service, "_billing_client", upstream_client)
+        billing_service.reset_billing_circuit()
+        try:
+            assert await process_cancellation_deletions(db_session) == 0
+            assert calls == [f"/entitlements/{user.id}/relay"]
+            assert db_session.get(Share, share_id) is not None
+            assert row.state == expected_state
+        finally:
+            await upstream_client.close()
+            billing_service.reset_billing_circuit()
+            get_settings.cache_clear()
+
+    @pytest.mark.db_commit
+    @pytest.mark.parametrize("activate_during_fetch", [False, True])
+    def test_same_id_activation_invalidates_ru_free_snapshot(
+        self, client, db_session, monkeypatch, activate_during_fetch
+    ):
+        monkeypatch.setenv("BILLING_STUB_MODE", "false")
+        monkeypatch.setenv("BILLING_SERVICE_TOKEN", "test-service-token")
+        monkeypatch.setenv("BILLING_SERVICE_ID", "relay-ru")
+        monkeypatch.setattr(billing_service, "_billing_client", None)
+        get_settings.cache_clear()
+        token = register_and_login(client, "activation-snapshot@example.com")
+        identity = str(
+            db_session.query(User).filter_by(email="activation-snapshot@example.com").one().id
+        )
+        db_session.commit()
+        data = {"user_id": identity, "subscription_id": "sub_same_id", "service_id": "relay-ru"}
+        response, _ = self._post_webhook(client, {"event": "subscription.created", "data": data})
+        assert response.status_code == 200
+        assert db_session.get(User, uuid.UUID(identity)).billing_subscription_id == "sub_same_id"
+        db_session.commit()
+        activation = {"event": "subscription.activated", "data": data | {"status": "active"}}
+        billing_state = "free"
+
+        async def billing_send(_client, request, **kwargs):
+            if request.url.path.endswith("/products"):
+                return httpx.Response(200, json=[], request=request)
+            assert request.url.path.endswith(f"/entitlements/{identity}/relay-ru")
+            if billing_state == "unavailable":
+                return httpx.Response(503, request=request)
+            if billing_state == "activating":
+                # The response was observed before activation but returns after its webhook.
+                response, _ = await asyncio.to_thread(self._post_webhook, client, activation)
+                assert response.status_code == 200
+            return httpx.Response(
+                200,
+                json={"plan": "free", "subscription": None, "entitlements": {}},
+                request=request,
+            )
+
+        # mock: external Billing HTTP boundary.
+        monkeypatch.setattr(httpx.AsyncClient, "send", billing_send)
+        headers = auth_headers(token)
+        verified = client.get("/v1/billing/plan", headers=headers)
+        assert verified.status_code == 200, verified.text
+        assert verified.json()["plan"] == "free"
+        assert verified.json()["entitlements"]["max_shares"]["limit"] == 1
+        assert verified.json()["entitlements"]["max_members_per_share"]["limit"] == 5
+        assert billing_service._read_entitlement_snapshot(identity, "relay-ru") is not None
+
+        if activate_during_fetch:
+            billing_service._entitlements_cache.clear()
+            billing_state = "activating"
+            rejected = client.get("/v1/billing/plan", headers=headers)
+            assert rejected.status_code == 503, rejected.text
+        else:
+            response, _ = self._post_webhook(client, activation)
+            assert response.status_code == 200
+
+        billing_service._entitlements_cache.clear()
+        billing_state = "unavailable"
+        rejected = client.get("/v1/billing/plan", headers=headers)
+        assert rejected.status_code == 503, rejected.text
 
     def test_webhook_cancellation_without_flag_does_not_schedule_deletion(
         self, client: TestClient, db_session
@@ -2139,7 +2288,7 @@ class TestNonStubModeMocksExternalBillingClient:
         billing_service._billing_client = None
 
     @pytest.mark.asyncio
-    async def test_get_entitlements_falls_back_to_stub_on_billing_service_error(self):
+    async def test_cold_entitlements_without_snapshot_fail_closed(self):
         from app.clients.billing_client import BillingServiceError
 
         with patch.object(
@@ -2152,9 +2301,86 @@ class TestNonStubModeMocksExternalBillingClient:
             )
             mock_get_client.return_value = mock_client
 
-            data = await billing_service.get_entitlements_cached("cid-nonstub-fallback")
-            # Billing Service failed -> falls back to stub entitlements, does not raise.
-            assert data["plan"] in ("Relay Free", "Unknown")
+            with pytest.raises(billing_service.BillingEntitlementsUnavailable):
+                await billing_service.get_entitlements_cached("cid-nonstub-fallback")
+
+    def test_paid_account_without_snapshot_receives_503(self, client, db_session, monkeypatch):
+        token = register_and_login(client, "paid-cold@example.com")
+        user = db_session.query(User).filter_by(email="paid-cold@example.com").one()
+        user.billing_subscription_id = "sub_paid"
+        db_session.commit()
+        calls = []
+
+        async def billing_send(_client, request, **kwargs):
+            calls.append(request.url.path)
+            return httpx.Response(503, request=request)
+
+        # mock: external Billing HTTP boundary.
+        monkeypatch.setattr(httpx.AsyncClient, "send", billing_send)
+        response = client.get("/v1/billing/plan", headers=auth_headers(token))
+
+        assert response.status_code == 503, response.text
+        assert calls == [f"/api/v1/entitlements/{user.id}/relay"]
+        assert "entitlements temporarily unavailable" in response.text
+
+    @pytest.mark.db_commit
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("paid", [False, True])
+    async def test_ru_cold_cache_keeps_last_verified_entitlements_on_503(
+        self, db_session, monkeypatch, paid
+    ):
+        identity = "ru-billing-snapshot"
+        user = User(email="ru-snapshot@example.com", password_hash="", casdoor_id=identity)
+        if paid:
+            user.billing_subscription_id = "sub_ru_paid"
+        db_session.add(user)
+        db_session.commit()
+        monkeypatch.setenv("BILLING_SERVICE_ID", "relay-ru")
+        get_settings.cache_clear()
+        calls = []
+        unavailable = False
+        entitlements = {
+            "max_shares": {"limit": 10},
+            "max_members_per_share": {"limit": 15},
+        }
+
+        def billing(request):
+            calls.append(request.url.path)
+            if unavailable or request.url.path.endswith("/products"):
+                return httpx.Response(503)
+            if paid:
+                return httpx.Response(
+                    200,
+                    json={
+                        "plan": "Relay RU Team",
+                        "subscription": {"id": "sub_ru_paid", "status": "active"},
+                        "entitlements": entitlements,
+                    },
+                )
+            return httpx.Response(200, json={"subscription": None, "entitlements": {}})
+
+        # mock: external Billing HTTP boundary.
+        upstream = BillingClient("https://billing.test", service_id="relay-ru")
+        await upstream._client.aclose()
+        upstream._client = httpx.AsyncClient(
+            base_url="https://billing.test", transport=httpx.MockTransport(billing)
+        )
+        monkeypatch.setattr(billing_service, "_billing_client", upstream)
+        try:
+            verified = await billing_service.get_entitlements_cached(identity)
+            assert verified["entitlements"]["max_shares"]["limit"] == (10 if paid else 1)
+            assert verified["entitlements"]["max_members_per_share"]["limit"] == (15 if paid else 5)
+            unavailable = True
+            billing_service._entitlements_cache.clear()
+            billing_service._free_product_cache.clear()
+            billing_service.reset_billing_circuit()
+            calls.clear()
+
+            assert await billing_service.get_entitlements_cached(identity) == verified
+            assert calls == [f"/entitlements/{identity}/relay-ru"]
+        finally:
+            await upstream.close()
+            get_settings.cache_clear()
 
     @pytest.mark.asyncio
     async def test_get_available_plans_raises_on_billing_service_error(self):
@@ -2206,7 +2432,7 @@ class TestNonStubModeMocksExternalBillingClient:
                     pass
 
             result = await billing_service.create_checkout_session(
-                "cid-checkout", {"product_id": "prod_relay_builder"}, _FakeDb(), _FakeUser()
+                "cid-checkout", {"product_id": "prod_relay_pro"}, _FakeDb(), _FakeUser()
             )
             assert result["checkout_url"] == "https://billing.entire.vc/checkout/abc"
             mock_client.create_subscription.assert_awaited_once()
@@ -2337,12 +2563,7 @@ class TestCatalogFreeEntitlements:
         assert data_ru["entitlements"] != data_relay["entitlements"]
 
     @pytest.mark.asyncio
-    async def test_free_fallback_uses_stub_plans_only_when_catalog_unreachable(self):
-        """Genuine emergency: the catalog fetch itself fails (a real
-        BillingServiceError, not '200 with no zero-price product'). Only
-        THEN does STUB_PLANS apply -- distinct from the no-subscription case
-        in test_free_fallback_uses_catalog_not_stub_plans_constant above,
-        where billing is reachable and the catalog resolves fine."""
+    async def test_confirmed_global_free_uses_global_defaults_when_catalog_unreachable(self):
         from app.clients.billing_client import BillingServiceError
 
         with patch.object(billing_service, "_get_billing_client") as mock_get_client:
@@ -2359,11 +2580,8 @@ class TestCatalogFreeEntitlements:
 
             data = await billing_service.get_entitlements_cached("cid-catalog-down")
 
-        stub_free = {
-            k: billing_stub._format_entitlement_value(v)
-            for k, v in billing_stub.STUB_PLANS["free"]["entitlements"].items()
-        }
-        assert data["entitlements"] == stub_free
+        assert data["entitlements"]["max_shares"] == {"limit": 3}
+        assert data["entitlements"]["max_members_per_share"] == {"limit": 3}
 
     @pytest.mark.asyncio
     async def test_catalog_free_entitlements_cached(self):

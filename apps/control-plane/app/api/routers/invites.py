@@ -17,7 +17,7 @@ from app.core.ratelimit import rate_limit_key
 from app.db import models
 from app.db.session import get_db
 from app.schemas import invite as invite_schema
-from app.services import auth_service, invite_service, share_service
+from app.services import auth_service, invite_service, posthog_service, share_service
 from app.services.instance_settings_service import get_branding
 from app.services.notification_service import get_notification_service
 from app.utils.url import build_invite_oauth_urls, get_base_url
@@ -221,6 +221,7 @@ def invite_page(
     base_url = get_base_url(request)
     oauth_urls = build_invite_oauth_urls(base_url, token, settings.oauth_provider_name)
     oauth_authorize_url = oauth_urls["oauth_authorize_url"]
+    oauth_authorize_url += posthog_service.utm_query_suffix(request.query_params)
 
     branding = get_branding(db)
     return templates.TemplateResponse(

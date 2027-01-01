@@ -1,0 +1,49 @@
+.account-sra {
+  --sra-surface: #fff;
+  --sra-ink: #14161b;
+  --sra-muted: #555b66;
+  --sra-line: #d8dce2;
+  --sra-hover: #f5f0fe;
+  --sra-focus: #7c3aed;
+
+  margin: 0 0 20px;
+  padding: 14px 16px;
+  border: 1px solid var(--sra-line);
+  border-radius: 10px;
+  background: var(--sra-surface);
+  color: var(--sra-ink);
+}
+
+.account-sra h2 {
+  margin: 0 0 8px;
+  font-size: 15px;
+  line-height: 1.4;
+  font-weight: 600;
+}
+
+.account-sra-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.account-sra-actions button {
+  min-height: 36px;
+  padding: 6px 10px;
+  border: 1px solid var(--sra-line);
+  border-radius: 6px;
+  background: var(--sra-surface);
+  color: var(--sra-ink);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.account-sra-actions button:hover { background: var(--sra-hover); }
+.account-sra-actions button:focus-visible { outline: 2px solid var(--sra-focus); outline-offset: 2px; }
+.account-sra-actions .account-sra-skip { border-color: transparent; color: var(--sra-muted); }
+
+@media (pointer: coarse) {
+  .account-sra-actions button { min-height: 44px; }
+}

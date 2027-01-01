@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 from app.core import security
 from app.db import models
 from app.schemas import user as user_schema
-from app.services import argus_service, audit_service
+from app.services import argus_service, audit_service, posthog_service
 
 
 def _normalize_email(email: str) -> str:
@@ -25,6 +25,10 @@ def create_user(
     db: Session,
     payload: user_schema.UserCreate,
     actor_user_id: uuid.UUID | None = None,
+    *,
+    utm_campaign: str | None = None,
+    invited_by_share_id: uuid.UUID | None = None,
+    commit: bool = True,
 ) -> models.User:
     if get_user_by_email(db, payload.email):
         raise HTTPException(
@@ -35,10 +39,13 @@ def create_user(
         password_hash=security.get_password_hash(payload.password),
         is_admin=payload.is_admin,
         is_active=payload.is_active,
+        utm_campaign=posthog_service.allowed_campaign(utm_campaign),
+        invited_by_share_id=invited_by_share_id,
+        sra_answer=posthog_service.SRA_PENDING,
     )
     db.add(user)
-    db.commit()
-    db.refresh(user)
+    db.flush()
+    posthog_service.track_signup(db, user.id)
 
     # Log user creation
     audit_service.log_action(
@@ -47,16 +54,23 @@ def create_user(
         actor_user_id=actor_user_id,
         target_user_id=user.id,
         details={"email": user.email, "is_admin": user.is_admin},
+        commit=False,
     )
 
+    if commit:
+        db.commit()
+        db.refresh(user)
+        register_password_user_in_argus(user)
+    return user
+
+
+def register_password_user_in_argus(user: models.User) -> None:
     # Register in Argus CRM for cross-product ownership / suppression tracking (S7/S2-3).
     argus_service.register_product_user(
         email=user.email,
         display_name=user.email.split("@")[0],
         registered_at=user.created_at,
     )
-
-    return user
 
 
 def update_user(

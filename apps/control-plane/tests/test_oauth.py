@@ -107,7 +107,9 @@ class TestOAuthService:
         )
 
         redirect_uri = "https://cp.example.com/callback"
-        authorize_url, state_token = oauth_service.generate_authorize_url(provider, redirect_uri)
+        authorize_url, state_token = oauth_service.generate_authorize_url(
+            db_session, provider, redirect_uri
+        )
 
         assert "https://casdoor.example.com/login/oauth/authorize" in authorize_url
         assert "client_id=test_client_id" in authorize_url

@@ -1,6 +1,7 @@
 {% extends 'account/operate.html' %}
 {% set account_section = 'overview' %}
 {% block head %}
+{% if show_sra %}<link rel="stylesheet" href="/static/css/account-sra.css">{% endif %}
 {% if user %}
   <!-- Static translations; tojson escapes HTML-sensitive characters and script terminators. -->
   <!-- nosemgrep: generic.html-templates.security.var-in-script-tag.var-in-script-tag -->
@@ -35,6 +36,7 @@
       <div><h1 id="overview-heading" tabindex="-1">Обзор</h1></div>
       <button id="refresh" class="button" type="button">{{ t.retry }}</button>
     </div>
+    {% if show_sra %}{% include 'account/sra.html' %}{% endif %}
     <div class="summary-grid">
       <section class="panel wallet-panel" aria-labelledby="current-heading">
         <div class="wallet-top">

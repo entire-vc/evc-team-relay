@@ -42,11 +42,14 @@ class OAuthCallbackResponse(BaseModel):
 
 
 class OAuthStateData(BaseModel):
-    """Data stored in OAuth state parameter."""
+    """Data needed to finish an OAuth sign-in."""
 
     code_verifier: str = Field(..., description="PKCE code verifier")
     redirect_uri: str = Field(..., description="OAuth redirect URI")
     created_at: datetime = Field(default_factory=datetime.utcnow, description="State creation time")
+    utm_campaign: str | None = None
+    utm_source: str | None = None
+    utm_medium: str | None = None
     return_url: str | None = Field(
         None, description="Optional URL to redirect to after OAuth callback"
     )

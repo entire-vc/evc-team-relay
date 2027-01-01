@@ -138,6 +138,13 @@ class User(Base, TimestampMixin):
     is_admin: Mapped[bool] = mapped_column(default=False, nullable=False)
     is_active: Mapped[bool] = mapped_column(default=True, nullable=False)
     email_verified: Mapped[bool] = mapped_column(default=False, nullable=False)
+    utm_campaign: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    utm_source: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    utm_medium: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # Keep the original attribution even if the inviting share is deleted.
+    invited_by_share_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    signup_invite_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    sra_answer: Mapped[str | None] = mapped_column(String(32), nullable=True)
     totp_secret_encrypted: Mapped[str | None] = mapped_column(String(255), nullable=True)
     totp_enabled: Mapped[bool] = mapped_column(default=False, nullable=False)
     backup_codes_encrypted: Mapped[str | None] = mapped_column(String(2000), nullable=True)
@@ -178,6 +185,56 @@ class User(Base, TimestampMixin):
         back_populates="user",
         cascade="all, delete-orphan",
     )
+
+
+class BillingEntitlementSnapshot(Base):
+    __tablename__ = "billing_entitlement_snapshots"
+
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    service_id: Mapped[str] = mapped_column(String(100), primary_key=True)
+    billing_subscription_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    data: Mapped[dict] = mapped_column(JSON, nullable=False)
+    observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    free_invalidated_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+
+class SaaSTelemetryState(Base):
+    __tablename__ = "saas_telemetry_state"
+
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    scope: Mapped[str] = mapped_column(String(36), primary_key=True)
+    data: Mapped[dict] = mapped_column(JSON, nullable=False)
+
+
+class SaaSTelemetryOutbox(Base):
+    __tablename__ = "saas_telemetry_outbox"
+    __table_args__ = (
+        UniqueConstraint("user_id", "sync_day", name="uq_saas_telemetry_outbox_sync_day"),
+        Index("ix_saas_telemetry_outbox_user_order", "user_id", "id"),
+        Index("ix_saas_telemetry_outbox_due", "next_attempt_at", "id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    event_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), default=uuid.uuid4, nullable=False
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    scope: Mapped[str] = mapped_column(String(36), nullable=False)
+    kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    arguments: Mapped[list] = mapped_column(JSON, nullable=False)
+    context: Mapped[dict] = mapped_column(JSON, nullable=False)
+    sync_day: Mapped[str | None] = mapped_column(String(10), nullable=True)
+    attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    next_attempt_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
 class Share(Base, TimestampMixin):
@@ -452,6 +509,19 @@ class UserOAuthAccount(Base, TimestampMixin):
 
     user: Mapped["User"] = relationship(back_populates="oauth_accounts")
     provider: Mapped["OAuthProvider"] = relationship(back_populates="user_accounts")
+
+
+class OAuthSignupState(Base):
+    """Short-lived server state for OAuth redirects carrying signup attribution."""
+
+    __tablename__ = "oauth_signup_states"
+
+    state_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    provider_name: Mapped[str] = mapped_column(String(50), nullable=False)
+    payload: Mapped[str] = mapped_column(Text, nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, index=True
+    )
 
 
 class OAuthLinkAttempt(Base):

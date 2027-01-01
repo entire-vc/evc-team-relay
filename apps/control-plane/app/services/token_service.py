@@ -145,7 +145,8 @@ def issue_relay_token(
 
     settings = get_settings()
     expires_in = timedelta(minutes=settings.relay_token_ttl_minutes)
-    expires_at = security.utcnow() + expires_in
+    issued_at = security.utcnow()
+    expires_at = issued_at + expires_in
 
     # Generate Ed25519-signed CWT token for relay-server authentication.
     #

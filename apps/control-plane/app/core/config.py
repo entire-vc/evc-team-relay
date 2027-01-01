@@ -3,7 +3,7 @@ from __future__ import annotations
 from functools import lru_cache
 from urllib.parse import urlsplit
 
-from pydantic import AnyUrl, Field
+from pydantic import AnyUrl, Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -368,6 +368,9 @@ class Settings(BaseSettings):
     )
     listmonk_api_user: str = Field(default="api", description="Listmonk API username")
     listmonk_api_password: str | None = Field(default=None, description="Listmonk API password")
+    listmonk_relay_token: SecretStr | None = Field(
+        default=None, description="Bearer token for the Relay Listmonk subscriber endpoint"
+    )
     listmonk_list_id: int = Field(default=8, description="Listmonk list ID for team-relay-users")
     listmonk_sync_interval: int = Field(
         default=300, description="Listmonk sync poll interval in seconds"
@@ -375,6 +378,8 @@ class Settings(BaseSettings):
 
     @property
     def listmonk_enabled(self) -> bool:
+        if self.listmonk_relay_token:
+            return bool(self.listmonk_url and urlsplit(self.listmonk_url).scheme == "https")
         return bool(self.listmonk_url and self.listmonk_api_password)
 
     # MinIO / S3 settings for asset storage
@@ -463,6 +468,10 @@ class Settings(BaseSettings):
     )
 
     # Argus CRM integration (S7: contact dedup + cross-product suppression-read)
+    posthog_telemetry_enabled: bool = False
+    posthog_api_key: SecretStr = Field(default=SecretStr(""))
+    posthog_host: str = "https://eu.i.posthog.com"
+
     argus_enabled: bool = Field(default=False, description="Enable Argus CRM integration")
     argus_api_url: str = Field(default="http://argus-api:8000", description="Argus API base URL")
     argus_timeout_seconds: float = Field(default=5.0, description="Argus API request timeout")
